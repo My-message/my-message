@@ -878,6 +878,14 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     let quick_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
     tauri::Builder::default()
+        // Must come first. Two copies would share one identity and one
+        // database but bind different ports: peers would then talk to one
+        // copy while the person looks at the other (messages and file offers
+        // seem to vanish, presence disagrees). A second launch just brings
+        // the running copy to the front.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = show_window(app.clone(), "main".into(), true);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
