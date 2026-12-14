@@ -86,7 +86,7 @@ cargo test --workspace --locked
 npm run check
 ```
 
-CI ([ci.yml](.github/workflows/ci.yml)) รันชุดนี้บน Windows, macOS และ Linux ทุกครั้งที่ push ขึ้น `main` และทุก pull request
+CI ([ci.yml](.github/workflows/ci.yml)) รันชุดนี้บน Linux ทุกครั้งที่ push ขึ้น `main` และทุก pull request แต่ข้าม commit ที่แก้แค่เอกสารหรือ spec เพื่อประหยัดนาที runner ถ้าจะตรวจบน Windows และ macOS ด้วย ให้กด Run workflow ในแท็บ Actions → CI แล้วติ๊ก `all_os`
 
 ### ออกตัวติดตั้ง
 

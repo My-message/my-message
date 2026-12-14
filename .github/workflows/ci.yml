@@ -1,9 +1,33 @@
 name: CI
 
+# Runner minutes are limited, so by default CI runs on Linux only (the
+# cheapest runner) and skips commits that touch only docs or specs.
+# To check all three systems, run it by hand from the Actions tab and tick
+# "all_os". The installers workflow builds on all three anyway.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "openspec/**"
+      - ".claude/**"
+      - ".agents/**"
+      - ".vscode/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "openspec/**"
+      - ".claude/**"
+      - ".agents/**"
+      - ".vscode/**"
+  workflow_dispatch:
+    inputs:
+      all_os:
+        description: "Run on Windows and macOS too"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os: ${{ fromJSON(inputs.all_os && '["ubuntu-22.04","windows-latest","macos-latest"]' || '["ubuntu-22.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +80,3 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: tests
         run: cargo test --workspace --locked
-
-      - name: Release build of the app binary
-        run: cargo build -p my-message --release --locked
