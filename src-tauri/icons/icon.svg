@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#16303A"/>
+      <stop offset="0.55" stop-color="#0C1820"/>
+      <stop offset="1" stop-color="#060A0E"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3DD6B5" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#3DD6B5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blip" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#B8FFEF"/>
+      <stop offset="0.45" stop-color="#5FEACB"/>
+      <stop offset="1" stop-color="#3DD6B5" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tile"><rect x="64" y="64" width="896" height="896" rx="208"/></clipPath>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <circle cx="512" cy="512" r="420" fill="url(#glow)"/>
+
+    <!-- Sweep: fades in over 90 degrees up to the leading edge (30 deg right of up) -->
+    <!-- Stacked wedges that all end at the leading edge, so the glow builds up toward it -->
+    <g fill="#3DD6B5" fill-opacity="0.016">
+      <path d="M512 512 L189.8 326.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L196.5 314.9 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L203.6 304.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L211.0 293.3 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L218.9 283.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L227.0 272.9 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L235.6 263.1 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L244.4 253.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L253.6 244.4 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L263.1 235.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L272.9 227.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L283.0 218.9 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L293.3 211.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L304.0 203.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L314.9 196.5 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L326.0 189.8 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L337.4 183.5 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L348.9 177.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L360.7 172.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L372.6 167.1 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L384.8 162.4 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L397.0 158.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L409.5 154.4 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L422.0 151.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L434.7 148.1 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L447.4 145.7 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L460.2 143.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L473.1 142.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L486.1 140.9 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L499.0 140.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L512.0 140.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L525.0 140.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L537.9 140.9 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L550.9 142.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L563.8 143.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L576.6 145.7 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L589.3 148.1 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L602.0 151.0 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L614.5 154.4 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L627.0 158.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L639.2 162.4 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L651.4 167.1 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L663.3 172.2 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L675.1 177.6 A372 372 0 0 1 698.0 189.8 Z"/>
+      <path d="M512 512 L686.6 183.5 A372 372 0 0 1 698.0 189.8 Z"/>
+    </g>
+
+    <!-- Rings -->
+    <g fill="none" stroke="#3DD6B5" stroke-width="28">
+      <circle cx="512" cy="512" r="330" stroke-opacity="0.35"/>
+      <circle cx="512" cy="512" r="222" stroke-opacity="0.6"/>
+      <circle cx="512" cy="512" r="114" stroke-opacity="0.9"/>
+    </g>
+
+    <!-- Leading edge of the sweep -->
+    <line x1="512" y1="512" x2="692" y2="200.2" stroke="#5FEACB" stroke-width="28" stroke-linecap="round"/>
+
+    <!-- Peers found on the radar -->
+    <circle cx="605" cy="256" r="92" fill="url(#blip)"/>
+    <circle cx="605" cy="256" r="40" fill="#C9FFF3"/>
+    <circle cx="300" cy="668" r="58" fill="url(#blip)" opacity="0.7"/>
+    <circle cx="300" cy="668" r="24" fill="#8FF5DE" opacity="0.8"/>
+
+    <!-- You, in the middle -->
+    <circle cx="512" cy="512" r="54" fill="#5FEACB"/>
+  </g>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="none" stroke="#3DD6B5" stroke-opacity="0.18" stroke-width="6"/>
+</svg>

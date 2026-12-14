@@ -751,7 +751,33 @@ fn notify(app: &AppHandle, c: &Core, title: &str, body: &str) {
     };
     // The OS drops banners while Do Not Disturb / Focus is on; the unread
     // counts still go up because they come from the database.
-    let _ = app.notification().builder().title(title).body(body).show();
+    let mut b = app.notification().builder().title(title).body(body);
+    if let Some(icon) = notify_icon(app) {
+        b = b.icon(icon);
+    }
+    let _ = b.show();
+}
+
+/// Linux banners look the icon up by the app's name in the icon theme. An
+/// AppImage installs no theme icon, so the banner showed a "missing" sign;
+/// give it a file path instead (the spec allows that), written once to the
+/// cache directory. Other systems take the icon from the app bundle.
+#[cfg(target_os = "linux")]
+fn notify_icon(app: &AppHandle) -> Option<String> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = app.path().app_cache_dir().ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let file = dir.join("notify-icon.png");
+        std::fs::write(&file, include_bytes!("../icons/128x128@2x.png")).ok()?;
+        Some(file.to_string_lossy().into_owned())
+    })
+    .clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_icon(_app: &AppHandle) -> Option<String> {
+    None
 }
 
 fn forward_events(app: AppHandle, c: Arc<Core>) {
