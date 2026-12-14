@@ -40,6 +40,12 @@
 - **macOS:** ถ้าขึ้นว่าเปิดไม่ได้ ให้คลิกขวาที่แอปแล้วเลือก Open หรือรัน `xattr -dr com.apple.quarantine /Applications/my-message.app` แล้วกดอนุญาตเรื่อง Keychain (Always Allow), Local Network และ Firewall
 - **Linux:** ต้องมีตัวเก็บกุญแจ (gnome-keyring หรือ KWallet) ทำงานอยู่ บน GNOME ต้องลง extension AppIndicator ถึงจะเห็นไอคอน tray
 
+### อัปเดต
+
+แอปเช็กเวอร์ชันใหม่ตอนเปิดและทุก 6 ชั่วโมง ถ้ามีจะขึ้นแถบ "มีเวอร์ชันใหม่" มุมล่างซ้าย กด **อัปเดตเลย** แล้วแอปจะโหลด ติดตั้ง และเปิดใหม่เอง หรือกด **ไว้ทีหลัง** ก็ได้ ไฟล์อัปเดตถูกเซ็นไว้ แอปจะไม่ยอมติดตั้งไฟล์ที่ลายเซ็นไม่ตรง
+
+ใช้ได้กับ Windows (`.exe`/`.msi`), macOS และ Linux แบบ `.AppImage` ถ้าติดตั้งบน Linux จาก `.deb` หรือ `.rpm` ให้โหลดตัวใหม่จากตารางด้านบนเอง
+
 ### เครือข่าย
 
 | ใช้ทำอะไร | Port |
@@ -99,7 +105,16 @@ CI ([ci.yml](.github/workflows/ci.yml)) รันชุดนี้บน Linux 
 workflow [release.yml](.github/workflows/release.yml) build ตัวติดตั้งทั้ง 3 ระบบ
 
 - กด Run workflow ในแท็บ Actions → Installers แล้วดาวน์โหลดไฟล์จาก Artifacts
-- หรือ push tag เช่น `git tag v0.2.0 && git push origin v0.2.0` ไฟล์จะถูกแนบไว้ใน draft release พร้อมสำเนาชื่อคงที่ (`my-message-windows-x64-setup.exe` ฯลฯ) ที่ลิงก์ดาวน์โหลดด้านบนใช้ กด Publish release แล้วลิงก์จะชี้ไปเวอร์ชันใหม่เอง
+ออกเวอร์ชันใหม่ให้ทุกเครื่องได้รับอัปเดต:
+
+1. แก้ `version` ใน [tauri.conf.json](src-tauri/tauri.conf.json) เช่นเป็น `0.2.0` แล้ว commit
+2. push tag: `git tag v0.2.0 && git push origin v0.2.0`
+3. สร้าง draft release ของ tag นั้นทันที (token ของ Actions สร้าง release เองไม่ได้ แต่แนบไฟล์ได้):
+   `gh release create v0.2.0 --draft --verify-tag --title "my-message v0.2.0" --notes "..."`
+4. รอ workflow เสร็จ ใน release จะมีตัวติดตั้ง สำเนาชื่อคงที่ (`my-message-windows-x64-setup.exe` ฯลฯ) และ `latest.json`
+5. กด Publish release ลิงก์ดาวน์โหลดด้านบนจะชี้ไปเวอร์ชันใหม่ และเครื่องที่ติดตั้งไว้จะเห็นแถบอัปเดต
+
+การเซ็นไฟล์อัปเดตใช้ secret `TAURI_SIGNING_PRIVATE_KEY` และ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` ของ repo ห้ามทำกุญแจนี้หาย ถ้าหายต้องให้ทุกเครื่องติดตั้งใหม่เองหนึ่งครั้ง
 
 ## โครงสร้างโปรเจกต์
 

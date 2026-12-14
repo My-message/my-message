@@ -11,6 +11,8 @@
     "core:default",
     "core:window:allow-start-dragging",
     "dialog:default",
-    "notification:default"
+    "notification:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

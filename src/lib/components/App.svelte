@@ -7,6 +7,7 @@
   import Palette, { type Command } from "./Palette.svelte";
   import Radar from "./Radar.svelte";
   import Settings from "./Settings.svelte";
+  import UpdateBar from "./UpdateBar.svelte";
   import Transfers from "./Transfers.svelte";
   import Verify from "./Verify.svelte";
   import Avatar from "./Avatar.svelte";
@@ -313,6 +314,7 @@
   </main>
 
   {#if toast}<div class="toast" role="status">{toast}</div>{/if}
+  <UpdateBar busy={transfers.filter((t) => t.status === "active").length} />
 </div>
 
 {#if modal === "palette"}
