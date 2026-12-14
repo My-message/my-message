@@ -4,6 +4,18 @@
 
 > สถานะ: เวอร์ชัน 0.1.0 กำลังพัฒนา (change `p2p-direct-messaging` ทำแล้ว 34/44 งาน) ทดสอบใช้งานจริงแล้วบน Windows หลายเครื่องในวงเดียวกัน ส่วน macOS และ Linux ยังไม่ได้ทดสอบบนเครื่องจริง
 
+## ⬇️ ดาวน์โหลด
+
+กดลิงก์แล้วได้ตัวติดตั้งของเวอร์ชันล่าสุดทันที ไม่ต้องมีบัญชี GitHub
+
+| ระบบ | ตัวติดตั้ง |
+| --- | --- |
+| **Windows** | [my-message-windows-x64-setup.exe](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64-setup.exe) (แนะนำ) · [.msi](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64.msi) |
+| **macOS** (Apple silicon และ Intel) | [my-message-macos.dmg](https://github.com/My-message/my-message/releases/latest/download/my-message-macos.dmg) |
+| **Linux** | [.deb](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-amd64.deb) (Ubuntu/Debian) · [.rpm](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.rpm) (Fedora) · [.AppImage](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.AppImage) (ทุก distro) |
+
+เวอร์ชันเก่าและบันทึกการเปลี่ยนแปลงอยู่ที่หน้า [Releases](https://github.com/My-message/my-message/releases) ก่อนเปิดครั้งแรกอ่าน[คำเตือนตอนติดตั้ง](#ติดตั้ง)ด้านล่างด้วย
+
 ## ทำอะไรได้บ้าง
 
 - **หาคนในวงเอง** ผ่าน mDNS ไม่ต้องตั้งค่า แสดงเป็นเรดาร์พร้อมสถานะออนไลน์ ถ้าอยู่คนละ subnet เพิ่ม IP หรือ subnet เองได้
@@ -20,13 +32,7 @@
 
 ## ติดตั้ง
 
-ดาวน์โหลดตัวติดตั้งได้จาก workflow **Installers** ในแท็บ Actions (เปิด run ล่าสุด แล้วดูหัวข้อ Artifacts) หรือจากหน้า Releases เมื่อมีการออกเวอร์ชัน
-
-| ระบบ | ไฟล์ |
-| --- | --- |
-| Windows | `my-message_x.y.z_x64-setup.exe` (แนะนำ, ไม่ต้องใช้สิทธิ์ admin) หรือ `.msi` |
-| macOS | `.dmg` (ใช้ได้ทั้ง Apple silicon และ Intel) |
-| Linux | `.deb` (Ubuntu/Debian), `.rpm` (Fedora) หรือ `.AppImage` |
+ดาวน์โหลดจากตาราง[ด้านบน](#️-ดาวน์โหลด) บน Windows ตัว `-setup.exe` ติดตั้งให้เฉพาะผู้ใช้คนนั้น ไม่ต้องใช้สิทธิ์ admin
 
 ตัวติดตั้งยังไม่ได้เซ็นโค้ด จึงจะเจอคำเตือนตอนเปิดครั้งแรก:
 
@@ -93,7 +99,7 @@ CI ([ci.yml](.github/workflows/ci.yml)) รันชุดนี้บน Linux 
 workflow [release.yml](.github/workflows/release.yml) build ตัวติดตั้งทั้ง 3 ระบบ
 
 - กด Run workflow ในแท็บ Actions → Installers แล้วดาวน์โหลดไฟล์จาก Artifacts
-- หรือ push tag เช่น `git tag v0.1.0 && git push origin v0.1.0` ไฟล์จะถูกแนบไว้ใน draft release ด้วย
+- หรือ push tag เช่น `git tag v0.2.0 && git push origin v0.2.0` ไฟล์จะถูกแนบไว้ใน draft release พร้อมสำเนาชื่อคงที่ (`my-message-windows-x64-setup.exe` ฯลฯ) ที่ลิงก์ดาวน์โหลดด้านบนใช้ กด Publish release แล้วลิงก์จะชี้ไปเวอร์ชันใหม่เอง
 
 ## โครงสร้างโปรเจกต์
 
