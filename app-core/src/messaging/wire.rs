@@ -1,0 +1,283 @@
+//! Message ids (ULID) and what travels inside the encrypted channel.
+//!
+//! Each channel message is one CBOR map with a `type` field. Types this build
+//! does not know decode as [`Wire::Unknown`] and are ignored, so newer peers
+//! can add types without breaking older ones.
+
+use crate::db::MessageId;
+use crate::transfer::ManifestEntry;
+use crate::transfer::manifest::MAX_ENTRIES;
+use crate::transfer::path::MAX_PATH_BYTES;
+use serde::{Deserialize, Serialize};
+
+/// Longest chat message, in UTF-8 bytes.
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// Most ids in one read receipt.
+pub const MAX_READ_IDS: usize = 1000;
+
+/// A new ULID: 48-bit millisecond time, then 80 random bits. Sorts by time.
+pub fn new_message_id(now_ms: i64) -> MessageId {
+    let mut id = [0u8; 16];
+    let t = (now_ms.max(0) as u64).to_be_bytes();
+    id[..6].copy_from_slice(&t[2..]);
+    getrandom::fill(&mut id[6..]).expect("OS random number generator");
+    MessageId(id)
+}
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+impl MessageId {
+    /// The 26-character ULID text form, for the UI.
+    pub fn to_ulid_string(&self) -> String {
+        let v = u128::from_be_bytes(self.0);
+        (0..26)
+            .rev()
+            .map(|i| CROCKFORD[((v >> (i * 5)) & 31) as usize] as char)
+            .collect()
+    }
+
+    pub fn from_ulid_string(s: &str) -> Option<Self> {
+        if s.len() != 26 {
+            return None;
+        }
+        let mut v: u128 = 0;
+        for c in s.bytes() {
+            let d = CROCKFORD
+                .iter()
+                .position(|x| *x == c.to_ascii_uppercase())?;
+            v = v.checked_mul(32)? | d as u128;
+        }
+        Some(Self(v.to_be_bytes()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Wire {
+    Msg {
+        id: [u8; 16],
+        created_at: i64,
+        body: String,
+    },
+    AckDelivered {
+        id: [u8; 16],
+    },
+    AckRead {
+        ids: Vec<[u8; 16]>,
+    },
+    /// Burn-after-read: never written to the database on either side.
+    Secret {
+        id: [u8; 16],
+        created_at: i64,
+        body: String,
+    },
+    SecretOpened {
+        id: [u8; 16],
+    },
+    /// "Send me your signed profile."
+    ProfileGet,
+    Profile {
+        name: String,
+        department: String,
+        avatar: Option<[u8; 32]>,
+        version: u32,
+        #[serde(with = "serde_bytes")]
+        signature: Vec<u8>,
+    },
+    /// "Send me the avatar with this hash."
+    AvatarGet {
+        hash: [u8; 32],
+    },
+    Avatar {
+        hash: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// "I would like to send you these files." Nothing is written on the
+    /// receiver's disk until it accepts.
+    FileOffer {
+        id: [u8; 16],
+        entries: Vec<ManifestEntry>,
+    },
+    FileAccept {
+        id: [u8; 16],
+    },
+    /// `reason` is a [`crate::transfer::RejectReason`] code.
+    FileReject {
+        id: [u8; 16],
+        reason: u8,
+    },
+    FilePause {
+        id: [u8; 16],
+    },
+    FileResume {
+        id: [u8; 16],
+    },
+    FileCancel {
+        id: [u8; 16],
+    },
+    /// A type from a newer build.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum WireError {
+    #[error("malformed message: {0}")]
+    Malformed(String),
+    #[error("message body too long")]
+    TooLong,
+}
+
+impl Wire {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(self, &mut out).expect("encoding to memory");
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let w: Wire =
+            ciborium::from_reader(bytes).map_err(|e| WireError::Malformed(e.to_string()))?;
+        match &w {
+            Wire::Msg { body, .. } | Wire::Secret { body, .. } if body.len() > MAX_BODY_BYTES => {
+                Err(WireError::TooLong)
+            }
+            Wire::AckRead { ids } if ids.len() > MAX_READ_IDS => Err(WireError::TooLong),
+            Wire::FileOffer { entries, .. }
+                if entries.len() > MAX_ENTRIES
+                    || entries.iter().any(|e| e.path.len() > MAX_PATH_BYTES) =>
+            {
+                Err(WireError::TooLong)
+            }
+            Wire::Avatar { data, .. } if data.len() > crate::profile::avatar::MAX_AVATAR_BYTES => {
+                Err(WireError::TooLong)
+            }
+            Wire::Profile {
+                name,
+                department,
+                signature,
+                ..
+            } if name.len() > 256 || department.len() > 256 || signature.len() != 64 => {
+                Err(WireError::Malformed("profile".into()))
+            }
+            _ => Ok(w),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ulids_sort_by_time_and_are_unique() {
+        let a = new_message_id(1_000);
+        let b = new_message_id(2_000);
+        assert!(a.0 < b.0);
+        assert_ne!(new_message_id(5).0, new_message_id(5).0);
+        let s = a.to_ulid_string();
+        assert_eq!(s.len(), 26);
+        assert_eq!(MessageId::from_ulid_string(&s), Some(a));
+        assert_eq!(MessageId::from_ulid_string(&s.to_lowercase()), Some(a));
+        assert_eq!(MessageId::from_ulid_string("not a ulid"), None);
+    }
+
+    #[test]
+    fn every_type_round_trips_with_a_type_field() {
+        let all = [
+            Wire::Msg {
+                id: [1; 16],
+                created_at: 7,
+                body: "สวัสดี".into(),
+            },
+            Wire::AckDelivered { id: [2; 16] },
+            Wire::AckRead {
+                ids: vec![[3; 16], [4; 16]],
+            },
+            Wire::Secret {
+                id: [5; 16],
+                created_at: 9,
+                body: "ลับ".into(),
+            },
+            Wire::SecretOpened { id: [6; 16] },
+            Wire::ProfileGet,
+            Wire::Profile {
+                name: "ธนา".into(),
+                department: "IT".into(),
+                avatar: Some([7; 32]),
+                version: 3,
+                signature: vec![8; 64],
+            },
+            Wire::FileOffer {
+                id: [1; 16],
+                entries: vec![ManifestEntry {
+                    path: "a/b.txt".into(),
+                    size: 5,
+                    hash: [2; 32],
+                }],
+            },
+            Wire::FileAccept { id: [1; 16] },
+            Wire::FileReject {
+                id: [1; 16],
+                reason: 1,
+            },
+            Wire::FilePause { id: [1; 16] },
+            Wire::FileResume { id: [1; 16] },
+            Wire::FileCancel { id: [1; 16] },
+            Wire::AvatarGet { hash: [9; 32] },
+            Wire::Avatar {
+                hash: [9; 32],
+                data: vec![1, 2, 3],
+            },
+        ];
+        for w in all {
+            let bytes = w.encode();
+            assert!(bytes.windows(4).any(|x| x == b"type"));
+            assert_eq!(Wire::decode(&bytes).unwrap(), w);
+        }
+    }
+
+    #[test]
+    fn avatar_data_travels_as_a_byte_string() {
+        let w = Wire::Avatar {
+            hash: [0; 32],
+            data: vec![0xaa; 1000],
+        };
+        // A CBOR byte string: ~1 KB, not ~2 KB of integers.
+        assert!(w.encode().len() < 1200);
+    }
+
+    #[test]
+    fn unknown_types_from_newer_builds_are_ignored() {
+        #[derive(Serialize)]
+        struct Future {
+            r#type: &'static str,
+            something: u32,
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &Future {
+                r#type: "file_offer_v9",
+                something: 1,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(Wire::decode(&bytes).unwrap(), Wire::Unknown);
+    }
+
+    #[test]
+    fn junk_and_oversized_bodies_are_rejected() {
+        assert!(matches!(
+            Wire::decode(b"\xff\x00"),
+            Err(WireError::Malformed(_))
+        ));
+        let big = Wire::Msg {
+            id: [0; 16],
+            created_at: 0,
+            body: "x".repeat(MAX_BODY_BYTES + 1),
+        };
+        assert_eq!(Wire::decode(&big.encode()), Err(WireError::TooLong));
+    }
+}

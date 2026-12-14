@@ -1,0 +1,501 @@
+<script lang="ts">
+  import { call, inTauri, on, why, type Contact, type Me, type Message, type Transfer } from "../api";
+  import { pickFiles } from "../pick";
+  import Chat from "./Chat.svelte";
+  import ContactList from "./ContactList.svelte";
+  import Modal from "./Modal.svelte";
+  import Palette, { type Command } from "./Palette.svelte";
+  import Radar from "./Radar.svelte";
+  import Settings from "./Settings.svelte";
+  import Transfers from "./Transfers.svelte";
+  import Verify from "./Verify.svelte";
+  import Avatar from "./Avatar.svelte";
+
+  let { me = $bindable(), version, lock }: { me: Me; version: string; lock: () => void } = $props();
+
+  let contacts = $state<Contact[]>([]);
+  let selected = $state<number | null>(null);
+  let messages = $state<Message[]>([]);
+  /** Secrets received this session, per contact (never stored). */
+  let secrets = $state<Record<number, Message[]>>({});
+  let transfers = $state<Transfer[]>([]);
+  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings">("");
+  let verifyId = $state<number | null>(null);
+  let dropTarget = $state<number | null>(null);
+  let toast = $state("");
+  let narrow = $state(false);
+
+  const current = $derived(contacts.find((c) => c.id === selected) ?? null);
+  const shown = $derived(
+    current
+      ? [...messages, ...(secrets[current.id] ?? [])].sort((a, b) => a.created_at - b.created_at)
+      : [],
+  );
+  const online = $derived(contacts.filter((c) => c.presence === "online").length);
+  const offers = $derived(transfers.filter((t) => !t.outgoing && t.status === "offered").length);
+  const collisionName = $derived(
+    current?.collision != null ? (contacts.find((c) => c.id === current!.collision)?.name ?? null) : null,
+  );
+
+  async function loadContacts() {
+    contacts = await call<Contact[]>("contacts").catch(() => contacts);
+  }
+  async function loadMessages() {
+    if (selected === null) return void (messages = []);
+    const id = selected;
+    const m = await call<Message[]>("conversation", { contact: id }).catch(() => []);
+    if (selected === id) messages = m;
+  }
+  async function loadTransfers() {
+    const fresh = await call<Transfer[]>("transfers").catch(() => transfers);
+    // Keep the last known rate; it only arrives with progress events.
+    const rates = new Map(transfers.map((t) => [t.id, t.rate]));
+    transfers = fresh.map((t) => ({ ...t, rate: t.rate ?? rates.get(t.id) }));
+  }
+
+  function markRead() {
+    if (selected !== null && document.hasFocus())
+      call("mark_read", { contact: selected }).then(loadContacts).catch(() => {});
+  }
+
+  function pick(id: number) {
+    selected = id;
+    modal = modal === "palette" ? "" : modal;
+  }
+
+  $effect(() => {
+    void selected;
+    loadMessages().then(markRead);
+  });
+
+  function say(t: string) {
+    toast = t;
+    setTimeout(() => toast === t && (toast = ""), 4000);
+  }
+
+  // Events from the core.
+  $effect(() => {
+    loadContacts();
+    loadTransfers();
+    const offs = [
+      on<any>("core", (p) => {
+        switch (p.kind) {
+          case "message":
+            if (p.message.contact === selected) {
+              messages = [...messages, p.message];
+              markRead();
+            }
+            loadContacts();
+            break;
+          case "status":
+            messages = messages.map((m) => (m.id === p.id ? { ...m, status: p.status } : m));
+            secrets = Object.fromEntries(
+              Object.entries(secrets).map(([k, l]) => [k, l.map((m) => (m.id === p.id ? { ...m, status: p.status } : m))]),
+            );
+            break;
+          case "secret":
+            secrets[p.contact] = [
+              ...(secrets[p.contact] ?? []),
+              { id: p.id, contact: p.contact, outgoing: false, body: "", created_at: p.created_at, status: "delivered", secret: true },
+            ];
+            break;
+          case "secret_gone":
+            secrets[p.contact] = (secrets[p.contact] ?? []).map((m) => (m.id === p.id ? { ...m, status: "read" } : m));
+            break;
+          case "progress":
+            transfers = transfers.map((t) => (t.id === p.id ? { ...t, done: p.done, total: p.total, rate: p.rate, status: "active" } : t));
+            break;
+          case "transfers":
+            loadTransfers();
+            break;
+          case "bad_name":
+            say(`ไม่รับไฟล์ชื่อ "${p.path}" เพราะชื่อหรือที่อยู่ไม่ปลอดภัย`);
+            break;
+          default:
+            loadContacts();
+        }
+      }),
+      on("presence", loadContacts),
+      on<number>("open-chat", (id) => pick(id)),
+    ];
+    const t = setInterval(loadContacts, 15_000);
+    const focus = () => markRead();
+    addEventListener("focus", focus);
+    return () => {
+      offs.forEach((o) => o.then((f) => f()));
+      clearInterval(t);
+      removeEventListener("focus", focus);
+    };
+  });
+
+  // Narrow layout: list and chat take turns below 860px.
+  $effect(() => {
+    const mq = matchMedia("(max-width: 859px)");
+    narrow = mq.matches;
+    const f = () => (narrow = mq.matches);
+    mq.addEventListener("change", f);
+    return () => mq.removeEventListener("change", f);
+  });
+
+  // Keyboard: Ctrl/Cmd+K palette.
+  $effect(() => {
+    const k = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        modal = modal === "palette" ? "" : "palette";
+      }
+    };
+    addEventListener("keydown", k);
+    return () => removeEventListener("keydown", k);
+  });
+
+  // Idle lock: 10 minutes without input, when a PIN is set and it is on.
+  $effect(() => {
+    let last = Date.now();
+    const touch = () => (last = Date.now());
+    const evs = ["pointerdown", "keydown", "pointermove", "wheel"];
+    evs.forEach((e) => addEventListener(e, touch, { passive: true }));
+    const t = setInterval(async () => {
+      if (Date.now() - last < 10 * 60_000) return;
+      const s = await call<any>("settings").catch(() => null);
+      if (s?.lock_idle && s.has_pin && (await call<boolean>("lock_now").catch(() => false))) lock();
+      last = Date.now();
+    }, 30_000);
+    return () => {
+      evs.forEach((e) => removeEventListener(e, touch));
+      clearInterval(t);
+    };
+  });
+
+  // Dragging files from the desktop onto a person on the radar, list or chat.
+  $effect(() => {
+    if (!inTauri) return;
+    let off: (() => void) | undefined;
+    import("@tauri-apps/api/webview").then(async ({ getCurrentWebview }) => {
+      off = await getCurrentWebview().onDragDropEvent((e) => {
+        const p = e.payload;
+        if (p.type === "leave") return void (dropTarget = null);
+        const r = devicePixelRatio || 1;
+        const el = document.elementFromPoint(p.position.x / r, p.position.y / r);
+        const id = Number(el?.closest<HTMLElement>("[data-drop-contact]")?.dataset.dropContact);
+        const c = contacts.find((c) => c.id === id);
+        if (p.type === "drop") {
+          dropTarget = null;
+          if (c) sendFiles(c.id, p.paths);
+          else if (p.paths.length) say("ปล่อยไฟล์บนคนในเรดาร์ รายชื่อ หรือห้องแชท");
+        } else {
+          dropTarget = c ? c.id : null;
+        }
+      });
+    });
+    return () => off?.();
+  });
+
+  async function sendFiles(id: number, paths: string[]) {
+    if (!paths.length) return;
+    const c = contacts.find((c) => c.id === id);
+    try {
+      await call("send_files", { contact: id, paths });
+      say(`ส่งคำขอส่งไฟล์ให้ ${c?.name} แล้ว รออีกฝ่ายกดรับ`);
+      loadTransfers();
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  async function attach() {
+    if (selected !== null) sendFiles(selected, await pickFiles());
+  }
+
+  async function send(text: string) {
+    if (selected === null) return null;
+    try {
+      const m = await call<Message>("send_text", { contact: selected, body: text });
+      if (m.contact === selected) messages = [...messages, m];
+      loadContacts();
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
+  async function sendSecret(text: string) {
+    if (selected === null) return null;
+    try {
+      const id = await call<string>("send_secret", { contact: selected, body: text });
+      const s: Message = { id, contact: selected, outgoing: true, body: "", created_at: Date.now(), status: "sent", secret: true };
+      secrets[selected] = [...(secrets[selected] ?? []), s];
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
+  function openVerify(id: number) {
+    verifyId = id;
+    modal = "verify";
+  }
+
+  async function lockNow() {
+    if (await call<boolean>("lock_now").catch(() => false)) lock();
+    else say("ตั้ง PIN ในหน้าตั้งค่าก่อน จึงจะล็อกได้");
+  }
+
+  const commands: Command[] = [
+    { label: "ส่งไฟล์ให้คนที่เปิดแชทอยู่", run: attach },
+    { label: "ส่งโฟลเดอร์ให้คนที่เปิดแชทอยู่", run: async () => selected !== null && sendFiles(selected, await pickFiles(true)) },
+    { label: "ศูนย์ส่งไฟล์", run: () => (modal = "transfers") },
+    { label: "ยืนยันตัวตนคนที่เปิดแชทอยู่", run: () => selected !== null && openVerify(selected) },
+    { label: "แสดงลายนิ้วมือของฉัน", run: () => (modal = "settings") },
+    { label: "ตั้งค่า", run: () => (modal = "settings") },
+    {
+      label: "เปลี่ยนสถานะ ซ่อนตัว/แสดงตัวบนเรดาร์",
+      run: async () => {
+        const s = await call<any>("settings");
+        await call("set_flag", { key: "hidden", on: !s.hidden });
+        say(s.hidden ? "แสดงตัวบนเรดาร์แล้ว" : "ซ่อนตัวจากเรดาร์แล้ว คนที่ยืนยันแล้วยังส่งหาคุณได้");
+      },
+    },
+    { label: "โหมดลอยตัว", run: () => call("show_window", { label: "dock", show: true }) },
+    { label: "ล็อกแอปตอนนี้", run: lockNow },
+  ];
+</script>
+
+<div class="app" class:narrow class:inchat={narrow && current}>
+  <header class="top">
+    <span class="logo">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="5" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="1.6" fill="#3DD6B5"></circle></svg>
+      <b>my-message</b>
+    </span>
+    <button class="search" onclick={() => (modal = "palette")} aria-keyshortcuts="Control+K" aria-label="ค้นหาคน หรือพิมพ์คำสั่ง (Ctrl+K)">
+      <span>ค้นหาคน หรือพิมพ์คำสั่ง</span><kbd>Ctrl K</kbd>
+    </button>
+    <span class="lan" role="status"><span class="dot" aria-hidden="true"></span>LAN · {online} คนออนไลน์</span>
+    <button class="ib" onclick={() => (modal = "transfers")} aria-label="ศูนย์ส่งไฟล์{offers ? ` มีคำขอ ${offers}` : ''}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"></path></svg>
+      {#if offers}<span class="nb" aria-hidden="true">{offers}</span>{/if}
+    </button>
+    <button class="ib" onclick={lockNow} aria-label="ล็อกแอป">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 018 0v3"></path></svg>
+    </button>
+    <button class="me" onclick={() => (modal = "settings")} aria-label="ตั้งค่าและโปรไฟล์ของฉัน">
+      <Avatar name={me.name} avatar={me.avatar} kp={me.keyprint} tone={me.tone} size={30} />
+    </button>
+  </header>
+
+  <aside aria-label="คนในวง LAN">
+    <Radar {contacts} {selected} {dropTarget} {pick} />
+    <h2 class="sec">ทุกคน <span class="muted">{contacts.length}</span></h2>
+    <ContactList {contacts} {selected} {dropTarget} {pick} />
+  </aside>
+
+  <main class="main">
+    {#if current}
+      {#if narrow}
+        <button class="back btn small" onclick={() => (selected = null)}>← รายชื่อ</button>
+      {/if}
+      <Chat
+        contact={current}
+        messages={shown}
+        {collisionName}
+        dropping={dropTarget === current.id}
+        {send}
+        {sendSecret}
+        {attach}
+        verify={() => openVerify(current!.id)}
+      />
+    {:else}
+      <div class="empty">
+        <p>เลือกคนจากเรดาร์หรือรายชื่อเพื่อเริ่มคุย</p>
+        <p class="muted">ลากไฟล์มาปล่อยบนคนในเรดาร์เพื่อส่งได้ทันที · Ctrl+K เพื่อค้นหา</p>
+      </div>
+    {/if}
+  </main>
+
+  {#if toast}<div class="toast" role="status">{toast}</div>{/if}
+</div>
+
+{#if modal === "palette"}
+  <Modal label="ค้นหาและคำสั่ง" close={() => (modal = "")} width="600px" top>
+    <Palette {contacts} {commands} {pick} close={() => (modal = "")} />
+  </Modal>
+{:else if modal === "verify" && verifyId !== null}
+  <Modal label="ยืนยันตัวตน" close={() => (modal = "")}>
+    <Verify contactId={verifyId} close={() => (modal = "")} changed={loadContacts} />
+  </Modal>
+{:else if modal === "transfers"}
+  <Modal label="ศูนย์ส่งไฟล์" close={() => (modal = "")} width="640px">
+    <Transfers {transfers} {contacts} verify={openVerify} close={() => (modal = "")} />
+  </Modal>
+{:else if modal === "settings"}
+  <Modal label="ตั้งค่า" close={() => (modal = "")} width="920px">
+    <Settings {me} {version} saved={(m) => ((me = m), loadContacts())} close={() => (modal = "")} />
+  </Modal>
+{/if}
+
+<style>
+  .app {
+    height: 100vh;
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr);
+    grid-template-rows: 56px minmax(0, 1fr);
+    grid-template-areas: "top top" "aside main";
+  }
+  .top {
+    grid-area: top;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .logo {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 15px;
+  }
+  .search {
+    flex: 1;
+    max-width: 460px;
+    margin: 0 auto;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 8px 0 14px;
+    border-radius: 10px;
+    border: 1px solid var(--line2);
+    background: var(--field);
+    color: var(--muted);
+  }
+  kbd {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--line3);
+  }
+  .lan {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .ib {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: 1px solid var(--line2);
+    background: transparent;
+    color: var(--soft);
+    display: grid;
+    place-items: center;
+  }
+  .nb {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    min-width: 18px;
+    height: 18px;
+    border-radius: 99px;
+    background: var(--warn);
+    color: #1a1305;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+  }
+  .me {
+    padding: 0;
+    border: 0;
+    background: none;
+    line-height: 0;
+    border-radius: 50%;
+  }
+  aside {
+    grid-area: aside;
+    min-height: 0;
+    overflow: auto;
+    padding: 18px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-right: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .sec {
+    margin: 8px 10px 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--soft);
+  }
+  .main {
+    grid-area: main;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .empty {
+    margin: auto;
+    text-align: center;
+    padding: 24px;
+  }
+  .empty p {
+    margin: 4px 0;
+  }
+  .back {
+    align-self: flex-start;
+    margin: 10px 16px 0;
+  }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    max-width: min(560px, 92vw);
+    padding: 10px 16px;
+    border-radius: 10px;
+    background: var(--raised);
+    border: 1px solid var(--line3);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  }
+  /* Narrow: one column; the list, or the chat once someone is picked. */
+  .narrow {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "top" "aside";
+  }
+  .narrow .lan,
+  .narrow .search span {
+    display: none;
+  }
+  .narrow .search {
+    flex: 0 0 auto;
+    margin: 0 0 0 auto;
+  }
+  .narrow aside {
+    border-right: 0;
+  }
+  .narrow .main {
+    display: none;
+  }
+  .narrow.inchat {
+    grid-template-areas: "top" "main";
+  }
+  .narrow.inchat aside {
+    display: none;
+  }
+  .narrow.inchat .main {
+    display: flex;
+  }
+</style>

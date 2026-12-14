@@ -1,0 +1,958 @@
+//! Desktop shell: commands for the Svelte UI, events from the core, tray,
+//! quick-reply shortcut and notifications.
+
+mod core;
+
+use crate::core::{Core, keys, lock};
+use app_core::applock;
+use app_core::db::{Direction, MessageId, MessageStatus, StoredMessage};
+use app_core::discovery::{Presence, PresenceEvent, list_interfaces};
+use app_core::identity::PublicId;
+use app_core::messaging::{Composer, PhotoChange, TransferInfo, UiEvent};
+use app_core::transfer::{FailReason, RejectReason, TransferId, TransferStatus};
+use app_core::trust::{Contact, ContactId, TrustState};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+
+/// What every command gets: the running core, or why it could not start.
+type Shared = Result<Arc<Core>, String>;
+type Res<T> = Result<T, String>;
+
+fn core(s: &State<'_, Shared>) -> Res<Arc<Core>> {
+    s.inner().clone()
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+// ----- conversions -----------------------------------------------------------
+
+fn data_url(webp: &[u8]) -> String {
+    format!(
+        "data:image/webp;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(webp)
+    )
+}
+
+fn keyprint(key: &PublicId) -> Value {
+    let k = key.keyprint();
+    let cells: Vec<bool> = k.cells.iter().flatten().copied().collect();
+    json!({ "cells": cells, "hue": k.hue })
+}
+
+fn state_name(s: &TrustState) -> &'static str {
+    match s {
+        TrustState::New => "new",
+        TrustState::Unverified => "unverified",
+        TrustState::Verified => "verified",
+        TrustState::KeyChanged(_) => "key_changed",
+    }
+}
+
+fn presence_name(p: Presence) -> &'static str {
+    match p {
+        Presence::Online => "online",
+        Presence::Away => "away",
+        Presence::Offline => "offline",
+    }
+}
+
+fn status_name(s: MessageStatus) -> &'static str {
+    match s {
+        MessageStatus::Sent => "sent",
+        MessageStatus::Delivered => "delivered",
+        MessageStatus::Read => "read",
+        MessageStatus::Failed => "failed",
+    }
+}
+
+fn message(m: &StoredMessage) -> Value {
+    json!({
+        "id": m.id.to_ulid_string(),
+        "contact": m.contact.0,
+        "outgoing": m.direction == Direction::Outgoing,
+        "body": m.body,
+        "created_at": m.created_at,
+        "status": status_name(m.status),
+    })
+}
+
+fn transfer_status(s: TransferStatus) -> Value {
+    let (name, reason) = match s {
+        TransferStatus::Offered => ("offered", None),
+        TransferStatus::Active => ("active", None),
+        TransferStatus::Paused => ("paused", None),
+        TransferStatus::Done => ("done", None),
+        TransferStatus::Cancelled => ("cancelled", None),
+        TransferStatus::Rejected(r) => (
+            "rejected",
+            Some(match r {
+                RejectReason::Declined => "declined",
+                RejectReason::Busy => "busy",
+                RejectReason::BadName => "bad_name",
+                RejectReason::Other => "other",
+            }),
+        ),
+        TransferStatus::Failed(r) => (
+            "failed",
+            Some(match r {
+                FailReason::HashMismatch => "hash",
+                FailReason::Disk => "disk",
+                FailReason::Protocol => "protocol",
+                FailReason::TimedOut => "timeout",
+            }),
+        ),
+    };
+    json!({ "status": name, "reason": reason })
+}
+
+fn transfer(t: &TransferInfo) -> Value {
+    let mut v = json!({
+        "id": t.id.to_hex(),
+        "contact": t.contact.0,
+        "outgoing": t.outgoing,
+        "name": t.name,
+        "files": t.files,
+        "total": t.total,
+        "done": t.done,
+    });
+    if let (Value::Object(o), Value::Object(s)) = (&mut v, transfer_status(t.status)) {
+        o.extend(s);
+    }
+    v
+}
+
+fn transfer_id(hex: &str) -> Res<TransferId> {
+    let mut id = [0u8; 16];
+    if hex.len() != 32 {
+        return Err("bad transfer id".into());
+    }
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(err)?;
+    }
+    Ok(TransferId(id))
+}
+
+fn message_id(s: &str) -> Res<MessageId> {
+    MessageId::from_ulid_string(s).ok_or_else(|| "bad message id".into())
+}
+
+fn contact_json(c: &Core, ct: &Contact, summary: Option<(u32, i64)>) -> Value {
+    let profile = c.messenger.profile(ct.id);
+    let verified = ct.state == TrustState::Verified;
+    let show_photo = verified || !c.flag(keys::AVATARS_VERIFIED_ONLY, false);
+    let avatar = show_photo
+        .then(|| c.messenger.avatar_path(ct.id))
+        .flatten()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| data_url(&b));
+    let (pending, old) = match &ct.state {
+        TrustState::KeyChanged(kc) => (
+            Some(kc.new_key.fingerprint()),
+            Some(kc.old_key.fingerprint()),
+        ),
+        _ => (None, None),
+    };
+    let (unread, last_at) = summary.unwrap_or((0, 0));
+    json!({
+        "id": ct.id.0,
+        "name": ct.name,
+        "department": profile.as_ref().map(|p| p.department.clone()).unwrap_or_default(),
+        "state": state_name(&ct.state),
+        "presence": presence_name(c.presence(&ct.key)),
+        "fingerprint": ct.key.fingerprint(),
+        "keyprint": keyprint(&ct.key),
+        "avatar": avatar,
+        "collision": c.messenger.name_collision(ct.id).map(|i| i.0),
+        "pending_fingerprint": pending,
+        "old_fingerprint": old,
+        "host": c.address(&ct.key).map(|a| a.ip().to_string()),
+        "unread": unread,
+        "last_at": last_at,
+        "composer": match c.messenger.composer(ct.id) {
+            Composer::Enabled => "enabled",
+            Composer::Offline => "offline",
+            Composer::KeyChanged => "key_changed",
+        },
+    })
+}
+
+fn me_json(c: &Core) -> Value {
+    let p = c.messenger.my_profile().profile;
+    json!({
+        "name": p.name,
+        "department": p.department,
+        "fingerprint": c.me.fingerprint(),
+        "keyprint": keyprint(&c.me),
+        "tone": c.setting(keys::TONE).and_then(|t| t.parse::<u8>().ok()).unwrap_or(0),
+        "avatar": c.messenger.my_avatar_webp().map(|b| data_url(&b)),
+        "port": c.port,
+    })
+}
+
+// ----- boot and profile -------------------------------------------------------
+
+#[tauri::command]
+fn boot_state(s: State<'_, Shared>) -> Value {
+    match s.inner() {
+        Err(e) => json!({ "error": e }),
+        Ok(c) => json!({
+            "onboarded": c.onboarded(),
+            "locked": c.is_locked(),
+            "me": if c.is_locked() { Value::Null } else { me_json(c) },
+            "version": app_core::version(),
+        }),
+    }
+}
+
+#[tauri::command]
+fn core_info() -> Value {
+    json!({ "version": app_core::version(), "protocol": app_core::PROTOCOL_VERSION })
+}
+
+/// Read a photo the user picked, refusing huge files before reading them.
+fn read_photo(path: &str) -> Res<Vec<u8>> {
+    let len = std::fs::metadata(path).map_err(err)?.len();
+    if len > app_core::profile::avatar::MAX_SOURCE_BYTES as u64 {
+        return Err("รูปใหญ่เกินไป".into());
+    }
+    std::fs::read(path).map_err(err)
+}
+
+/// What the photo will look like once cropped, shrunk and stripped of
+/// metadata: exactly what peers will get.
+#[tauri::command]
+async fn preview_photo(path: String) -> Res<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = read_photo(&path)?;
+        let a =
+            app_core::profile::normalize_avatar(&bytes).map_err(|e| format!("ใช้รูปนี้ไม่ได้: {e}"))?;
+        Ok(data_url(&a.webp))
+    })
+    .await
+    .map_err(err)?
+}
+
+/// First run and later profile edits. `photo_path` sets a new photo,
+/// `remove_photo` removes it; neither keeps the current one.
+#[tauri::command]
+async fn save_profile(
+    app: AppHandle,
+    name: String,
+    department: String,
+    tone: u8,
+    photo_path: Option<String>,
+    remove_photo: bool,
+) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let name = app_core::discovery::announce::clean_name(&name);
+    if name.is_empty() {
+        return Err("ต้องใส่ชื่อ".into());
+    }
+    let department = app_core::discovery::announce::clean_name(&department);
+    let c2 = c.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = photo_path.as_deref().map(read_photo).transpose()?;
+        let change = match &bytes {
+            Some(b) => PhotoChange::New(b),
+            None if remove_photo => PhotoChange::Remove,
+            None => PhotoChange::Keep,
+        };
+        c2.messenger
+            .update_my_profile(&name, &department, change)
+            .map_err(|e| format!("บันทึกโปรไฟล์ไม่ได้: {e}"))?;
+        c2.messenger
+            .set_setting(keys::TONE, Some(&tone.min(4).to_string()))
+            .map_err(err)?;
+        c2.save_profile()
+    })
+    .await
+    .map_err(err)??;
+    if c.dir.get().is_some() {
+        c.announce();
+    } else {
+        start_discovery(&app, &c)?;
+    }
+    Ok(me_json(&c))
+}
+
+fn start_discovery(app: &AppHandle, c: &Arc<Core>) -> Res<()> {
+    let app = app.clone();
+    let c2 = c.clone();
+    c.start_discovery(move |e, new_contact| {
+        let _ = app.emit("presence", ());
+        if new_contact && let PresenceEvent::Up { announcement, .. } = e {
+            notify(
+                &app,
+                &c2,
+                "มีคนใหม่ในวง",
+                &format!("{} เข้ามาในวง LAN", announcement.name),
+            );
+        }
+    })
+}
+
+// ----- contacts and chat ----------------------------------------------------------
+
+#[tauri::command]
+fn contacts(s: State<'_, Shared>) -> Res<Vec<Value>> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let summaries = c.messenger.chat_summaries().map_err(err)?;
+    let mut out: Vec<(i64, Value)> = c
+        .messenger
+        .contacts()
+        .iter()
+        .map(|ct| {
+            let sm = summaries
+                .iter()
+                .find(|(id, ..)| *id == ct.id)
+                .map(|(_, u, t)| (*u, *t));
+            (sm.map_or(0, |s| s.1), contact_json(&c, ct, sm))
+        })
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(out.into_iter().map(|(_, v)| v).collect())
+}
+
+#[tauri::command]
+fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    Ok(c.messenger
+        .conversation(ContactId(contact))
+        .map_err(err)?
+        .iter()
+        .map(message)
+        .collect())
+}
+
+#[tauri::command]
+async fn send_text(app: AppHandle, contact: u64, body: String) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .send_text(ContactId(contact), &body)
+            .map(|m| message(&m))
+            .map_err(send_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+fn send_error(e: app_core::messaging::SendError) -> String {
+    use app_core::messaging::SendError as E;
+    match e {
+        E::Offline => "อีกฝ่ายออฟไลน์อยู่ ส่งได้เมื่อกลับมา".into(),
+        E::KeyChanged => "กุญแจของคนนี้เปลี่ยน ต้องตัดสินใจก่อนส่ง".into(),
+        E::TooLong => "ข้อความยาวเกินไป".into(),
+        E::SecretUnsupported => "แอปของอีกฝ่ายยังไม่รองรับข้อความลับ".into(),
+        E::Unsupported => "แอปของอีกฝ่ายยังไม่รองรับการส่งไฟล์".into(),
+        other => other.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn mark_read(app: AppHandle, contact: u64) -> Res<()> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger.mark_read(ContactId(contact)).map(|_| ())
+    })
+    .await
+    .map_err(err)?
+    .map_err(send_error)
+}
+
+// ----- verification ------------------------------------------------------------
+
+#[tauri::command]
+fn verify_info(s: State<'_, Shared>, contact: u64) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let id = ContactId(contact);
+    let ct = c.messenger.contact(id).ok_or("no such contact")?;
+    Ok(json!({
+        "contact": contact_json(&c, &ct, None),
+        "code": c.messenger.verification_code(id),
+        "my_fingerprint": c.me.fingerprint(),
+    }))
+}
+
+#[tauri::command]
+fn mark_verified(s: State<'_, Shared>, contact: u64) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .mark_verified(ContactId(contact))
+        .map_err(|_| "ยืนยันไม่ได้ในสถานะนี้".to_string())?;
+    c.apply_settings();
+    Ok(())
+}
+
+#[tauri::command]
+fn accept_new_key(s: State<'_, Shared>, contact: u64) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .accept_new_key(ContactId(contact))
+        .map_err(send_error)
+}
+
+// ----- files ---------------------------------------------------------------------
+
+#[tauri::command]
+async fn send_files(app: AppHandle, contact: u64, paths: Vec<String>) -> Res<String> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    if paths.is_empty() {
+        return Err("ไม่มีไฟล์".into());
+    }
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .send_files(ContactId(contact), &paths)
+            .map(|id| id.to_hex())
+            .map_err(send_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+fn transfers(s: State<'_, Shared>) -> Res<Vec<Value>> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let mut v = c.messenger.transfers();
+    v.reverse();
+    Ok(v.iter().map(transfer).collect())
+}
+
+#[tauri::command]
+async fn transfer_action(app: AppHandle, id: String, action: String) -> Res<()> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let id = transfer_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let m = &c.messenger;
+        match action.as_str() {
+            "accept" => m.accept_transfer(id, &c.download_dir()),
+            "reject" => m.reject_transfer(id),
+            "pause" => m.pause_transfer(id),
+            "resume" => m.resume_transfer(id),
+            "cancel" => m.cancel_transfer(id),
+            _ => return Err("unknown action".to_string()),
+        }
+        .map_err(send_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+// ----- secrets -------------------------------------------------------------------
+
+#[tauri::command]
+async fn send_secret(app: AppHandle, contact: u64, body: String) -> Res<String> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .send_secret(ContactId(contact), &body)
+            .map(|id| id.to_ulid_string())
+            .map_err(send_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Show a secret while the user holds the button. Turns on screen-capture
+/// protection where the OS allows it.
+#[tauri::command]
+fn reveal_secret(s: State<'_, Shared>, window: WebviewWindow, id: String) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let protected = set_capture_protection(window, true).unwrap_or(false);
+    let text = c.messenger.reveal_secret(message_id(&id)?);
+    Ok(json!({ "text": text.map(|t| t.as_str().to_owned()), "protected": protected }))
+}
+
+#[tauri::command]
+fn hide_secret(s: State<'_, Shared>, window: WebviewWindow, id: String) -> Res<()> {
+    let c = core(&s)?;
+    c.messenger.hide_secret(message_id(&id)?);
+    let _ = set_capture_protection(window, false);
+    Ok(())
+}
+
+/// Block screen capture of the window while a secret message is shown
+/// (Windows `SetWindowDisplayAffinity`, macOS `sharingType = none`).
+/// Returns `false` where the OS cannot do it (Linux), so the UI shows the
+/// warning the spec asks for.
+#[tauri::command]
+fn set_capture_protection(window: WebviewWindow, enabled: bool) -> Res<bool> {
+    if !app_core::messaging::capture_protection_supported() {
+        return Ok(false);
+    }
+    window.set_content_protected(enabled).map_err(err)?;
+    Ok(true)
+}
+
+// ----- settings, network, lock ---------------------------------------------------
+
+#[tauri::command]
+fn settings(s: State<'_, Shared>) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let d = c.dir.get();
+    Ok(json!({
+        "auto_accept_verified": c.flag(keys::AUTO_ACCEPT, false),
+        "avatars_verified_only": c.flag(keys::AVATARS_VERIFIED_ONLY, false),
+        "hidden": c.flag(keys::HIDDEN, false),
+        "notifications": c.flag(keys::NOTIFY, true),
+        "lock_idle": c.flag(keys::LOCK_IDLE, false),
+        "has_pin": c.setting(keys::PIN).is_some(),
+        "retention_days": c.messenger.retention_days().map_err(err)?,
+        "download_dir": c.download_dir().display().to_string(),
+        "interface": c.setting(keys::INTERFACE),
+        "interfaces": list_interfaces().unwrap_or_default().iter().map(|i| json!({
+            "name": i.name,
+            "addrs": i.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "targets": d.map(|d| d.targets().iter().map(|t| t.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "capture_protection": app_core::messaging::capture_protection_supported(),
+    }))
+}
+
+#[tauri::command]
+fn set_flag(s: State<'_, Shared>, key: String, on: bool) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let k = match key.as_str() {
+        "auto_accept_verified" => keys::AUTO_ACCEPT,
+        "avatars_verified_only" => keys::AVATARS_VERIFIED_ONLY,
+        "hidden" => keys::HIDDEN,
+        "notifications" => keys::NOTIFY,
+        "lock_idle" => keys::LOCK_IDLE,
+        _ => return Err("unknown setting".into()),
+    };
+    c.messenger
+        .set_setting(k, Some(if on { "1" } else { "0" }))
+        .map_err(err)?;
+    c.apply_settings();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_retention(s: State<'_, Shared>, days: Option<u32>) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger.set_retention_days(days).map_err(err)?;
+    let _ = c.messenger.purge_expired();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_download_dir(s: State<'_, Shared>, dir: String) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    if !PathBuf::from(&dir).is_dir() {
+        return Err("ไม่พบโฟลเดอร์นี้".into());
+    }
+    c.messenger
+        .set_setting(keys::DOWNLOAD_DIR, Some(&dir))
+        .map_err(err)?;
+    c.apply_settings();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_interface(s: State<'_, Shared>, name: Option<String>) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .set_setting(keys::INTERFACE, name.as_deref())
+        .map_err(err)?;
+    if let Some(d) = c.dir.get() {
+        d.set_interface(name).map_err(err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_target(s: State<'_, Shared>, target: String, add: bool) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let d = c.dir.get().ok_or("ยังไม่ได้เริ่มค้นหาคนในวง")?;
+    let t: app_core::discovery::Target = target.trim().parse().map_err(|e| match e {
+        app_core::discovery::TargetError::TooLarge { max } => {
+            format!("subnet ใหญ่เกินไป ใหญ่สุดคือ /{max}")
+        }
+        _ => "ต้องเป็น IPv4 หรือ subnet เช่น 10.20.5.0/24".to_string(),
+    })?;
+    if add {
+        d.add_target(&t.to_string()).map_err(err)?;
+        d.probe_now();
+    } else {
+        d.remove_target(&t);
+    }
+    let list: Vec<String> = d.targets().iter().map(|t| t.to_string()).collect();
+    c.messenger
+        .set_setting(keys::TARGETS, Some(&list.join(",")))
+        .map_err(err)
+}
+
+#[tauri::command]
+fn set_pin(s: State<'_, Shared>, pin: Option<String>) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let stored = match pin {
+        Some(p) => Some(applock::hash_pin(&p).map_err(|_| "PIN ต้องเป็นตัวเลข 4-32 หลัก")?),
+        None => None,
+    };
+    c.messenger
+        .set_setting(keys::PIN, stored.as_deref())
+        .map_err(err)
+}
+
+#[tauri::command]
+fn lock_now(app: AppHandle) -> Res<bool> {
+    let c = core(&app.state::<Shared>())?;
+    if c.setting(keys::PIN).is_none() {
+        return Ok(false);
+    }
+    c.locked.store(true, Ordering::SeqCst);
+    let _ = app.emit("locked", true);
+    Ok(true)
+}
+
+#[tauri::command]
+fn unlock(app: AppHandle, pin: String) -> Res<()> {
+    let c = core(&app.state::<Shared>())?;
+    let Some(stored) = c.setting(keys::PIN) else {
+        c.locked.store(false, Ordering::SeqCst);
+        return Ok(());
+    };
+    lock(&c.attempts)
+        .try_unlock(&pin, &stored, Instant::now())
+        .map_err(|e| match e {
+            applock::LockError::Wait(s) => format!("ใส่ผิดหลายครั้ง รออีก {s} วินาที"),
+            applock::LockError::Wrong => "PIN ไม่ถูกต้อง".into(),
+            other => other.to_string(),
+        })?;
+    c.locked.store(false, Ordering::SeqCst);
+    let _ = app.emit("locked", false);
+    Ok(())
+}
+
+#[tauri::command]
+fn export_backup(s: State<'_, Shared>, path: String, password: String) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    if password.chars().count() < 8 {
+        return Err("รหัสผ่านต้องยาวอย่างน้อย 8 ตัวอักษร".into());
+    }
+    let (id, _) = app_core::identity::load_or_create(&app_core::identity::KeychainStore::default())
+        .map_err(err)?;
+    let blob = id.export_backup(&password).map_err(err)?;
+    std::fs::write(path, blob).map_err(err)
+}
+
+// ----- windows: quick reply and dock ----------------------------------------------
+
+#[tauri::command]
+fn quick_target(s: State<'_, Shared>) -> Res<Value> {
+    let c = core(&s)?;
+    if c.is_locked() {
+        return Ok(json!({ "locked": true }));
+    }
+    let Some(id) = *lock(&c.last_sender) else {
+        return Ok(Value::Null);
+    };
+    let ct = c.messenger.contact(id).ok_or("no such contact")?;
+    let last = c
+        .messenger
+        .conversation(id)
+        .map_err(err)?
+        .into_iter()
+        .rev()
+        .find(|m| m.direction == Direction::Incoming);
+    Ok(json!({
+        "contact": contact_json(&c, &ct, None),
+        "last": last.as_ref().map(message),
+    }))
+}
+
+#[tauri::command]
+fn show_window(app: AppHandle, label: String, show: bool) -> Res<()> {
+    let w = app.get_webview_window(&label).ok_or("no such window")?;
+    if show {
+        w.show().map_err(err)?;
+        let _ = w.unminimize();
+        w.set_focus().map_err(err)?;
+    } else {
+        w.hide().map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Open the main window on a chat (from the dock or a notification).
+#[tauri::command]
+fn open_chat(app: AppHandle, contact: u64) -> Res<()> {
+    show_window(app.clone(), "main".into(), true)?;
+    app.emit_to("main", "open-chat", contact).map_err(err)
+}
+
+fn toggle_quick(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("quick") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            let _ = w.center();
+            let _ = w.show();
+            let _ = w.set_focus();
+            let _ = app.emit_to("quick", "quick-open", ());
+        }
+    }
+}
+
+// ----- events and notifications -----------------------------------------------------
+
+fn notify(app: &AppHandle, c: &Core, title: &str, body: &str) {
+    if !c.flag(keys::NOTIFY, true) {
+        return;
+    }
+    // A focused window already shows the message, unless it is locked: then
+    // it shows only the PIN screen and the banner is the only sign.
+    let main_focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if main_focused && !c.is_locked() {
+        return;
+    }
+    // While locked, say only that something arrived.
+    let (title, body) = if c.is_locked() {
+        ("my-message", "มีข้อความใหม่")
+    } else {
+        (title, body)
+    };
+    // The OS drops banners while Do Not Disturb / Focus is on; the unread
+    // counts still go up because they come from the database.
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn forward_events(app: AppHandle, c: Arc<Core>) {
+    let Some(rx) = c.take_events() else { return };
+    std::thread::spawn(move || {
+        while let Ok(e) = rx.recv() {
+            let name = |id: ContactId| {
+                c.messenger
+                    .contact(id)
+                    .map(|ct| ct.name)
+                    .unwrap_or_default()
+            };
+            let payload = match &e {
+                UiEvent::Message(m) => {
+                    *lock(&c.last_sender) = Some(m.contact);
+                    notify(
+                        &app,
+                        &c,
+                        &name(m.contact),
+                        &format!("{}\n(Ctrl+Shift+Space เพื่อตอบ)", m.body),
+                    );
+                    json!({ "kind": "message", "message": message(m) })
+                }
+                UiEvent::Status {
+                    contact,
+                    id,
+                    status,
+                } => json!({ "kind": "status", "contact": contact.0,
+                    "id": id.to_ulid_string(), "status": status_name(*status) }),
+                UiEvent::SecretReceived {
+                    contact,
+                    id,
+                    created_at,
+                } => {
+                    notify(&app, &c, &name(*contact), "ส่งข้อความลับมา กดค้างเพื่ออ่านในแอป");
+                    json!({ "kind": "secret", "contact": contact.0,
+                        "id": id.to_ulid_string(), "created_at": created_at })
+                }
+                UiEvent::SecretOpened { contact, id } | UiEvent::SecretBurned { contact, id } => {
+                    json!({ "kind": "secret_gone", "contact": contact.0, "id": id.to_ulid_string() })
+                }
+                UiEvent::TransferOffered(t) => {
+                    notify(
+                        &app,
+                        &c,
+                        &name(t.contact),
+                        &format!("ต้องการส่ง {} ({} ไฟล์)", t.name, t.files),
+                    );
+                    json!({ "kind": "transfers" })
+                }
+                UiEvent::TransferProgress {
+                    id,
+                    done,
+                    total,
+                    bytes_per_sec,
+                } => json!({ "kind": "progress", "id": id.to_hex(), "done": done,
+                    "total": total, "rate": bytes_per_sec }),
+                UiEvent::TransferRefusedName { contact, path } => json!({
+                    "kind": "bad_name", "contact": contact.0, "path": path }),
+                UiEvent::TransferReceived { .. }
+                | UiEvent::Transfer { .. }
+                | UiEvent::TransferResumed { .. } => json!({ "kind": "transfers" }),
+                UiEvent::Composer { .. }
+                | UiEvent::ContactChanged(_)
+                | UiEvent::ProfileChanged(_)
+                | UiEvent::AvatarReady { .. }
+                | UiEvent::AvatarRejected { .. } => json!({ "kind": "contacts" }),
+            };
+            // Content never reaches a locked window.
+            if c.is_locked() {
+                let _ = app.emit("core", json!({ "kind": "contacts" }));
+            } else {
+                let _ = app.emit("core", payload);
+            }
+        }
+    });
+}
+
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "เปิด my-message", true, None::<&str>)?;
+    let dock = MenuItem::with_id(app, "dock", "โหมดลอยตัว", true, None::<&str>)?;
+    let quick = MenuItem::with_id(
+        app,
+        "quick",
+        "ตอบด่วน (Ctrl+Shift+Space)",
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "quit", "ออกจากแอป", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &dock, &quick, &quit])?;
+    let mut b = TrayIconBuilder::with_id("main")
+        .tooltip("my-message")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "show" => {
+                let _ = show_window(app.clone(), "main".into(), true);
+            }
+            "dock" => {
+                let _ = show_window(app.clone(), "dock".into(), true);
+            }
+            "quick" => toggle_quick(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|t, e| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
+                let _ = show_window(t.app_handle().clone(), "main".into(), true);
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        b = b.icon(icon.clone());
+    }
+    b.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let quick_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, sc, e| {
+                    if *sc == quick_key && e.state() == ShortcutState::Pressed {
+                        toggle_quick(app);
+                    }
+                })
+                .build(),
+        )
+        .setup(move |app| {
+            let data_dir = app.path().app_data_dir()?;
+            let shared: Shared = Core::boot(data_dir);
+            if let Ok(c) = &shared {
+                forward_events(app.handle().clone(), c.clone());
+                if c.onboarded()
+                    && let Err(e) = start_discovery(app.handle(), c)
+                {
+                    eprintln!("{e}");
+                }
+            }
+            app.manage(shared);
+            // Windows are created only now, so the page can never call a
+            // command before the core's state is managed.
+            for w in app.config().app.windows.clone() {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &w)?.build()?;
+            }
+            tray(app)?;
+            // Another program may own the shortcut; the tray menu still works.
+            if let Err(e) = app.global_shortcut().register(quick_key) {
+                eprintln!("shortcut: {e}");
+            }
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            // Closing the main window keeps the app running in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                let _ = w.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            core_info,
+            boot_state,
+            preview_photo,
+            save_profile,
+            contacts,
+            conversation,
+            send_text,
+            mark_read,
+            verify_info,
+            mark_verified,
+            accept_new_key,
+            send_files,
+            transfers,
+            transfer_action,
+            send_secret,
+            reveal_secret,
+            hide_secret,
+            set_capture_protection,
+            settings,
+            set_flag,
+            set_retention,
+            set_download_dir,
+            set_interface,
+            set_target,
+            set_pin,
+            lock_now,
+            unlock,
+            export_backup,
+            quick_target,
+            show_window,
+            open_chat,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

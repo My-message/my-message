@@ -1,0 +1,43 @@
+:root {
+  --bg: #0b0e13;
+  --panel: #0f141b;
+  --card: #121821;
+  --field: #141922;
+  --raised: #1a212c;
+  --line: #1e2530;
+  --line2: #252d3a;
+  --line3: #2e3746;
+  /* Borders that identify a control: at least 3:1 on every surface. */
+  --edge: #636e80;
+  --text: #e6edf3;
+  --soft: #c9d1db;
+  --muted: #9aa4b2;
+  --accent: #3dd6b5;
+  --accent-dim: #1f6e5e;
+  --danger: #ff6b5b;
+  --warn: #f5b84a;
+  --font: "IBM Plex Sans Thai", "Noto Sans Thai", "Leelawadee UI", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .55; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+.btn { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line3); background: transparent; color: var(--soft); }
+.btn.primary { border: 0; background: var(--accent); color: var(--bg); font-weight: 600; }
+.btn.danger { border-color: var(--danger); color: #ff8a7d; }
+.btn.warn { border: 0; background: var(--warn); color: #1a1305; font-weight: 600; }
+.btn.small { min-height: 32px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+.field { height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--edge); background: var(--card); color: var(--text); width: 100%; }
+.field::placeholder { color: #8b95a3; }
+.label { font-size: 12px; color: var(--muted); }
+.err { color: #ff8a7d; font-size: 13px; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 99px; }

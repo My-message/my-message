@@ -1,0 +1,26 @@
+[package]
+name = "app-core"
+description = "Network, crypto and storage core of my-message (no UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2 = "0.6.0"
+blake3 = "1.8.9"
+chacha20poly1305 = "0.11.0"
+curve25519-dalek = "5.1.0"
+ed25519-dalek = "3.0.0"
+if-addrs = "0.15"
+getrandom = "0.4.4"
+image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
+keyring = "4.2.0"
+mdns-sd = "0.22.1"
+rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+snow = "0.10.3"
+thiserror = "2.0.21"
+webp = "0.3.1"
+zeroize = "1.9.2"
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"

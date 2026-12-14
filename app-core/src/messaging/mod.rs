@@ -1,0 +1,1221 @@
+//! One-to-one messages over the encrypted channel: send, receive, drop
+//! duplicates, delivered/read receipts, and burn-after-read secrets.
+//!
+//! [`Messenger`] owns the trust book, the database and one channel per peer.
+//! It listens for incoming channels, and dials out when there is something
+//! to send. The UI hears about everything through [`UiEvent`]s.
+//!
+//! Rules it enforces:
+//! * nothing is sent to an offline peer (spec: no queueing in this change);
+//! * nothing is sent to a `KeyChanged` contact, nor over a channel whose
+//!   handshake proved any key other than the contact's;
+//! * messages are only accepted from a key that is exactly a contact's key;
+//! * in hidden mode only verified contacts may connect in;
+//! * secrets never touch the database.
+
+pub mod files;
+pub mod secret;
+pub mod wire;
+
+#[cfg(test)]
+mod files_tests;
+
+pub use files::{RESUME_WINDOW, TransferInfo};
+pub use secret::{READ_TIME, SecretStore};
+pub use wire::{MAX_BODY_BYTES, Wire, new_message_id};
+
+use crate::channel::{
+    Capabilities, Channel, ChannelError, ChannelReader, ChannelWriter, HANDSHAKE_TIMEOUT, PeerInfo,
+};
+use crate::db::{Database, DbError, Direction, MessageId, MessageStatus, StoredMessage, now_ms};
+use crate::discovery::{Discovery, may_connect};
+use crate::identity::{Identity, PublicId};
+use crate::profile::avatar::Avatar;
+use crate::profile::cache::DEFAULT_CACHE_BYTES;
+use crate::profile::{
+    AvatarCache, AvatarError, AvatarFetcher, AvatarHash, Profile, ProfileBook, SignedProfile,
+    normalize_avatar, verify_received_avatar,
+};
+use crate::transfer::{DataMsg, TransferId, TransferStatus};
+use crate::trust::{Contact, ContactId, HandshakeCheck, Observation, TrustBook, TrustState};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const POLL: Duration = Duration::from_millis(50);
+
+/// Where peers are right now. Discovery is the real one; tests and manually
+/// added peers use [`MapDirectory`].
+pub trait Directory: Send + Sync {
+    /// Address of `key` while it is online, else `None`.
+    fn address(&self, key: &PublicId) -> Option<SocketAddr>;
+    /// Display name it announced, if known.
+    fn name(&self, _key: &PublicId) -> Option<String> {
+        None
+    }
+}
+
+impl Directory for Discovery {
+    fn address(&self, key: &PublicId) -> Option<SocketAddr> {
+        if self.is_online(key) {
+            Discovery::address(self, key)
+        } else {
+            None
+        }
+    }
+
+    fn name(&self, key: &PublicId) -> Option<String> {
+        self.announcement(key).map(|a| a.name)
+    }
+}
+
+/// A fixed table of peers.
+#[derive(Default)]
+pub struct MapDirectory(Mutex<HashMap<PublicId, (SocketAddr, String)>>);
+
+impl MapDirectory {
+    pub fn set(&self, key: PublicId, addr: SocketAddr, name: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, (addr, name.to_owned()));
+    }
+
+    pub fn remove(&self, key: &PublicId) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+    }
+}
+
+impl Directory for MapDirectory {
+    fn address(&self, key: &PublicId) -> Option<SocketAddr> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .map(|v| v.0)
+    }
+
+    fn name(&self, key: &PublicId) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .map(|v| v.1.clone())
+    }
+}
+
+/// What to do with my photo when updating my profile.
+#[derive(Clone, Copy, Debug)]
+pub enum PhotoChange<'a> {
+    Keep,
+    Remove,
+    /// A PNG, JPEG or WebP picked by the user.
+    New(&'a [u8]),
+}
+
+/// Whether the message box of a chat is usable, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Composer {
+    Enabled,
+    /// "ออฟไลน์อยู่ ส่งได้เมื่ออีกฝ่ายกลับมา"
+    Offline,
+    /// Red bar: the contact's key changed; the user must decide first.
+    KeyChanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    /// A new incoming message (duplicates are not reported).
+    Message(StoredMessage),
+    /// One of our messages changed status (delivered, read, failed).
+    Status {
+        contact: ContactId,
+        id: MessageId,
+        status: MessageStatus,
+    },
+    Composer {
+        contact: ContactId,
+        state: Composer,
+    },
+    /// A secret arrived. Its text is fetched with [`Messenger::reveal_secret`]
+    /// while the user holds it, never carried in an event.
+    SecretReceived {
+        contact: ContactId,
+        id: MessageId,
+        created_at: i64,
+    },
+    /// The recipient read our secret; both copies are gone.
+    SecretOpened {
+        contact: ContactId,
+        id: MessageId,
+    },
+    /// A secret we received was read for 10 s and wiped.
+    SecretBurned {
+        contact: ContactId,
+        id: MessageId,
+    },
+    /// A contact's trust state or name changed; reload it.
+    ContactChanged(ContactId),
+    /// A newer verified profile (name, department, avatar hash) arrived.
+    ProfileChanged(ContactId),
+    /// The contact's avatar is ready at `path` (verified and re-encoded).
+    AvatarReady {
+        contact: ContactId,
+        path: PathBuf,
+    },
+    /// The avatar received was refused (bad hash, too large, ...): show
+    /// initials instead.
+    AvatarRejected {
+        contact: ContactId,
+    },
+    /// Someone wants to send files; waiting for "รับไฟล์" or "ปฏิเสธ".
+    /// Nothing has been written to disk.
+    TransferOffered(TransferInfo),
+    /// A transfer changed status (accepted, paused, done, failed, ...).
+    Transfer {
+        id: TransferId,
+        contact: ContactId,
+        status: TransferStatus,
+    },
+    /// At most four times a second per transfer.
+    TransferProgress {
+        id: TransferId,
+        done: u64,
+        total: u64,
+        bytes_per_sec: u64,
+    },
+    /// Sender side: the receiver already had `from` bytes, sending the rest.
+    TransferResumed {
+        id: TransferId,
+        from: u64,
+    },
+    /// Everything arrived and matched its hash; these are the top-level
+    /// files and folders created.
+    TransferReceived {
+        id: TransferId,
+        contact: ContactId,
+        paths: Vec<PathBuf>,
+    },
+    /// An offer was refused because a file name would land outside the
+    /// destination folder ("ชื่อไฟล์ไม่ถูกต้อง").
+    TransferRefusedName {
+        contact: ContactId,
+        path: String,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    #[error("no such contact")]
+    UnknownContact,
+    #[error("the contact is offline")]
+    Offline,
+    #[error("the contact's key changed; accept or reject it first")]
+    KeyChanged,
+    #[error("the contact's app does not support secret messages")]
+    SecretUnsupported,
+    #[error("the contact's app does not support this")]
+    Unsupported,
+    #[error("no such transfer, or not in a state that allows this")]
+    NoSuchTransfer,
+    #[error("{0}")]
+    Transfer(String),
+    #[error("message too long")]
+    TooLong,
+    #[error(transparent)]
+    Channel(#[from] ChannelError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Avatar(#[from] AvatarError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+struct Session {
+    peer: PeerInfo,
+    writer: Mutex<ChannelWriter>,
+    alive: AtomicBool,
+}
+
+impl Session {
+    fn send(&self, w: &Wire) -> Result<(), ChannelError> {
+        let r = lock(&self.writer).send(&w.encode());
+        if r.is_err() {
+            self.close();
+        }
+        r
+    }
+
+    fn close(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        lock(&self.writer).close();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct Inner {
+    me: Identity,
+    db: Mutex<Database>,
+    book: Mutex<TrustBook>,
+    dir: Arc<dyn Directory>,
+    sessions: Mutex<HashMap<PublicId, Arc<Session>>>,
+    secrets: Mutex<SecretStore>,
+    events: Mutex<Sender<UiEvent>>,
+    hidden: AtomicBool,
+    stop: AtomicBool,
+    profile: Mutex<SignedProfile>,
+    avatar: Mutex<Option<Avatar>>,
+    profiles: Mutex<ProfileBook>,
+    avatars: Mutex<AvatarCache>,
+    fetcher: Mutex<AvatarFetcher>,
+    transfers: Mutex<HashMap<TransferId, files::Transfer>>,
+    auto_accept: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    hook: Mutex<Option<files::Hook>>,
+}
+
+pub struct Messenger {
+    inner: Arc<Inner>,
+    port: u16,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Messenger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Messenger")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Messenger {
+    /// Load contacts from `db`, keep peers' avatars in `avatar_dir`, listen
+    /// on `port` (0 picks one) and start.
+    pub fn start(
+        me: Identity,
+        db: Database,
+        dir: Arc<dyn Directory>,
+        port: u16,
+        avatar_dir: &Path,
+    ) -> Result<(Self, Receiver<UiEvent>), SendError> {
+        let book = TrustBook::from_contacts(db.load_contacts()?);
+        let avatars = AvatarCache::open(avatar_dir, DEFAULT_CACHE_BYTES)?;
+        let profile = SignedProfile::sign(
+            &me,
+            Profile {
+                name: String::new(),
+                department: String::new(),
+                avatar: None,
+                version: 0,
+            },
+        );
+        let listener =
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(ChannelError::Io)?;
+        listener.set_nonblocking(true).map_err(ChannelError::Io)?;
+        let port = listener.local_addr().map_err(ChannelError::Io)?.port();
+        let (tx, rx) = channel();
+        let inner = Arc::new(Inner {
+            me,
+            db: Mutex::new(db),
+            book: Mutex::new(book),
+            dir,
+            sessions: Mutex::new(HashMap::new()),
+            secrets: Mutex::new(SecretStore::default()),
+            events: Mutex::new(tx),
+            hidden: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            profile: Mutex::new(profile),
+            avatar: Mutex::new(None),
+            profiles: Mutex::new(ProfileBook::default()),
+            avatars: Mutex::new(avatars),
+            fetcher: Mutex::new(AvatarFetcher::default()),
+            transfers: Mutex::new(HashMap::new()),
+            auto_accept: Mutex::new(None),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        });
+        let a = inner.clone();
+        let t = inner.clone();
+        let threads = vec![
+            std::thread::spawn(move || accept_loop(&a, &listener)),
+            std::thread::spawn(move || secret_loop(&t)),
+        ];
+        Ok((
+            Self {
+                inner,
+                port,
+                threads,
+            },
+            rx,
+        ))
+    }
+
+    /// TCP port the messenger listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn public_key(&self) -> PublicId {
+        self.inner.me.public()
+    }
+
+    // ----- contacts -------------------------------------------------------
+
+    pub fn contacts(&self) -> Vec<Contact> {
+        lock(&self.inner.book).contacts().to_vec()
+    }
+
+    pub fn contact(&self, id: ContactId) -> Option<Contact> {
+        lock(&self.inner.book).get(id).cloned()
+    }
+
+    /// Discovery saw `key` announcing `name`: add or update the contact
+    /// (trust rule A applies). Returns the contact the key belongs to.
+    pub fn peer_seen(&self, key: PublicId, name: &str) -> ContactId {
+        self.inner.observe(key, name)
+    }
+
+    /// Call when discovery reports a peer going online or offline, so the
+    /// chat's message box is enabled or disabled.
+    pub fn presence_changed(&self, key: &PublicId) {
+        let id = lock(&self.inner.book)
+            .contacts()
+            .iter()
+            .find(|c| c.key == *key)
+            .map(|c| c.id);
+        if let Some(id) = id {
+            if self.inner.dir.address(key).is_none() {
+                self.inner.drop_session(key);
+            }
+            self.inner.emit(UiEvent::Composer {
+                contact: id,
+                state: self.composer(id),
+            });
+        }
+    }
+
+    pub fn composer(&self, id: ContactId) -> Composer {
+        match self.contact(id) {
+            Some(c) if !c.can_send() => Composer::KeyChanged,
+            Some(c) if self.inner.dir.address(&c.key).is_some() => Composer::Enabled,
+            _ => Composer::Offline,
+        }
+    }
+
+    /// The user confirmed the 6-digit codes match. A contact never talked
+    /// to is remembered (TOFU) and verified in one step.
+    pub fn mark_verified(&self, id: ContactId) -> Result<(), SendError> {
+        self.inner
+            .update_contact(id, |b| {
+                b.first_contact(id)?;
+                b.codes_match(id)
+            })
+            .map_err(|_| SendError::UnknownContact)
+    }
+
+    /// The 6-digit code to compare with `id`, as "12 34 56".
+    pub fn verification_code(&self, id: ContactId) -> Option<String> {
+        let c = self.contact(id)?;
+        Some(crate::identity::verification_code(
+            &self.inner.me.public(),
+            &c.key,
+        ))
+    }
+
+    /// The verified contact whose name this unverified one shares, if any.
+    pub fn name_collision(&self, id: ContactId) -> Option<ContactId> {
+        lock(&self.inner.book).name_collision(id)
+    }
+
+    /// The user accepted a changed key.
+    pub fn accept_new_key(&self, id: ContactId) -> Result<(), SendError> {
+        self.inner
+            .update_contact(id, |b| b.accept_new_key(id))
+            .map_err(|_| SendError::UnknownContact)?;
+        self.presence_changed(&self.contact(id).ok_or(SendError::UnknownContact)?.key);
+        Ok(())
+    }
+
+    /// Hidden from the radar: only verified contacts may connect in.
+    pub fn set_hidden(&self, hidden: bool) {
+        self.inner.hidden.store(hidden, Ordering::SeqCst);
+    }
+
+    // ----- profiles -------------------------------------------------------
+
+    /// Set my name, department and (optionally) photo. The photo is cropped,
+    /// shrunk and stripped of metadata; the profile version goes up by one
+    /// and the new signed profile is pushed to every open channel. Announce
+    /// the returned version and [`Messenger::my_avatar_short_hash`] in
+    /// discovery.
+    pub fn set_my_profile(
+        &self,
+        name: &str,
+        department: &str,
+        photo: Option<&[u8]>,
+    ) -> Result<SignedProfile, SendError> {
+        let change = match photo {
+            Some(p) => PhotoChange::New(p),
+            None => PhotoChange::Remove,
+        };
+        self.update_my_profile(name, department, change)
+    }
+
+    /// Like [`Messenger::set_my_profile`], able to keep the current photo.
+    pub fn update_my_profile(
+        &self,
+        name: &str,
+        department: &str,
+        photo: PhotoChange<'_>,
+    ) -> Result<SignedProfile, SendError> {
+        let avatar = match photo {
+            PhotoChange::New(p) => Some(normalize_avatar(p)?),
+            PhotoChange::Remove => None,
+            PhotoChange::Keep => lock(&self.inner.avatar).clone(),
+        };
+        let version = lock(&self.inner.profile).profile.version + 1;
+        let signed = SignedProfile::sign(
+            &self.inner.me,
+            Profile {
+                name: name.to_owned(),
+                department: department.to_owned(),
+                avatar: avatar.as_ref().map(|a| a.hash),
+                version,
+            },
+        );
+        *lock(&self.inner.avatar) = avatar;
+        *lock(&self.inner.profile) = signed.clone();
+        let sessions: Vec<_> = lock(&self.inner.sessions).values().cloned().collect();
+        for s in sessions {
+            let _ = s.send(&profile_wire(&signed));
+        }
+        Ok(signed)
+    }
+
+    /// Put back the profile saved at the last run, at its saved version, so
+    /// the next change gets a higher version than peers already hold.
+    /// `avatar_webp` is our own earlier output of [`normalize_avatar`].
+    pub fn restore_my_profile(
+        &self,
+        name: &str,
+        department: &str,
+        avatar_webp: Option<Vec<u8>>,
+        version: u32,
+    ) -> SignedProfile {
+        let avatar = avatar_webp.map(|webp| Avatar {
+            hash: AvatarHash::of(&webp),
+            webp,
+        });
+        let signed = SignedProfile::sign(
+            &self.inner.me,
+            Profile {
+                name: name.to_owned(),
+                department: department.to_owned(),
+                avatar: avatar.as_ref().map(|a| a.hash),
+                version,
+            },
+        );
+        *lock(&self.inner.avatar) = avatar;
+        *lock(&self.inner.profile) = signed.clone();
+        signed
+    }
+
+    /// My avatar as sent to peers (256×256 WebP), to save and to show.
+    pub fn my_avatar_webp(&self) -> Option<Vec<u8>> {
+        lock(&self.inner.avatar).as_ref().map(|a| a.webp.clone())
+    }
+
+    pub fn my_profile(&self) -> SignedProfile {
+        lock(&self.inner.profile).clone()
+    }
+
+    /// The 16-hex-character avatar hash for the mDNS `av` field.
+    pub fn my_avatar_short_hash(&self) -> Option<String> {
+        lock(&self.inner.avatar).as_ref().map(|a| a.hash.short())
+    }
+
+    /// Discovery saw `key` announce profile version `profile_version`. Adds
+    /// the contact like [`Messenger::peer_seen`], and asks for the signed
+    /// profile if the announced version is newer than the one we hold.
+    pub fn peer_announced(&self, key: PublicId, name: &str, profile_version: u32) -> ContactId {
+        let id = self.peer_seen(key, name);
+        if lock(&self.inner.profiles).is_newer(&key, profile_version)
+            && let Ok(c) = self.inner.sendable(id)
+        {
+            let _ = self.inner.deliver(&c, &Wire::ProfileGet, None);
+        }
+        id
+    }
+
+    /// The latest verified profile of a contact.
+    pub fn profile(&self, id: ContactId) -> Option<Profile> {
+        let key = self.contact(id)?.key;
+        lock(&self.inner.profiles).get(&key).cloned()
+    }
+
+    /// Path of the contact's cached avatar, if we have the current one.
+    pub fn avatar_path(&self, id: ContactId) -> Option<PathBuf> {
+        let key = self.contact(id)?.key;
+        let hash = lock(&self.inner.profiles).get(&key)?.avatar?;
+        lock(&self.inner.avatars).get(&key, &hash)
+    }
+
+    // ----- messages -------------------------------------------------------
+
+    pub fn conversation(&self, id: ContactId) -> Result<Vec<StoredMessage>, DbError> {
+        lock(&self.inner.db).conversation(id)
+    }
+
+    /// Send a chat message. Refused while the contact is offline or its key
+    /// changed. Once stored, a delivery failure leaves it marked `Failed`.
+    pub fn send_text(&self, to: ContactId, body: &str) -> Result<StoredMessage, SendError> {
+        if body.len() > MAX_BODY_BYTES {
+            return Err(SendError::TooLong);
+        }
+        let c = self.inner.sendable(to)?;
+        let now = now_ms();
+        let msg = StoredMessage {
+            id: new_message_id(now),
+            contact: to,
+            direction: Direction::Outgoing,
+            body: body.to_owned(),
+            created_at: now,
+            status: MessageStatus::Sent,
+        };
+        lock(&self.inner.db).insert_message(&msg)?;
+        let wire = Wire::Msg {
+            id: msg.id.0,
+            created_at: now,
+            body: msg.body.clone(),
+        };
+        match self.inner.deliver(&c, &wire, None) {
+            Ok(()) => Ok(msg),
+            Err(e) => {
+                let db = lock(&self.inner.db);
+                db.set_message_status(msg.id, MessageStatus::Failed)?;
+                drop(db);
+                self.inner.emit(UiEvent::Status {
+                    contact: to,
+                    id: msg.id,
+                    status: MessageStatus::Failed,
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// The user opened the chat: mark incoming messages read and tell the
+    /// sender (if it is online). Returns how many were marked.
+    pub fn mark_read(&self, id: ContactId) -> Result<usize, SendError> {
+        let ids = lock(&self.inner.db).mark_incoming_read(id)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if let Ok(c) = self.inner.sendable(id) {
+            for chunk in ids.chunks(wire::MAX_READ_IDS) {
+                let w = Wire::AckRead {
+                    ids: chunk.iter().map(|m| m.0).collect(),
+                };
+                // Best effort: a lost read receipt only leaves "delivered".
+                let _ = self.inner.deliver(&c, &w, None);
+            }
+        }
+        Ok(ids.len())
+    }
+
+    /// Send a burn-after-read secret. Never stored in the database.
+    pub fn send_secret(&self, to: ContactId, body: &str) -> Result<MessageId, SendError> {
+        if body.len() > MAX_BODY_BYTES {
+            return Err(SendError::TooLong);
+        }
+        let c = self.inner.sendable(to)?;
+        let now = now_ms();
+        let id = new_message_id(now);
+        let wire = Wire::Secret {
+            id: id.0,
+            created_at: now,
+            body: body.to_owned(),
+        };
+        self.inner
+            .deliver(&c, &wire, Some(Capabilities::SECRET_MESSAGES))?;
+        lock(&self.inner.secrets).add_outgoing(id, to, body.to_owned());
+        Ok(id)
+    }
+
+    /// Whether secrets can be sent to this contact (both apps support them).
+    /// `None` when there is no open channel yet to tell.
+    pub fn supports_secrets(&self, id: ContactId) -> Option<bool> {
+        let key = self.contact(id)?.key;
+        lock(&self.inner.sessions)
+            .get(&key)
+            .filter(|s| s.alive.load(Ordering::SeqCst))
+            .map(|s| s.peer.negotiated.supports(Capabilities::SECRET_MESSAGES))
+    }
+
+    /// The user is holding a secret bubble: its text, and the read timer runs.
+    pub fn reveal_secret(&self, id: MessageId) -> Option<Zeroizing<String>> {
+        lock(&self.inner.secrets).reveal(&id, Instant::now())
+    }
+
+    /// The user let go of the bubble.
+    pub fn hide_secret(&self, id: MessageId) {
+        lock(&self.inner.secrets).hide(&id, Instant::now());
+    }
+
+    /// Is this secret (sent or received) still held in memory?
+    pub fn secret_exists(&self, id: MessageId) -> bool {
+        let s = lock(&self.inner.secrets);
+        s.has_incoming(&id) || s.has_outgoing(&id)
+    }
+
+    /// Delete history past the retention setting. Run at start and hourly.
+    /// Per contact: unread incoming messages and time of the newest message.
+    pub fn chat_summaries(&self) -> Result<Vec<(ContactId, u32, i64)>, DbError> {
+        lock(&self.inner.db).chat_summaries()
+    }
+
+    /// Read or change a stored setting (the desktop shell's preferences).
+    pub fn setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        lock(&self.inner.db).setting(key)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<(), DbError> {
+        let db = lock(&self.inner.db);
+        match value {
+            Some(v) => db.set_setting(key, v),
+            None => db.remove_setting(key),
+        }
+    }
+
+    pub fn retention_days(&self) -> Result<Option<u32>, DbError> {
+        lock(&self.inner.db).retention_days()
+    }
+
+    pub fn set_retention_days(&self, days: Option<u32>) -> Result<(), DbError> {
+        lock(&self.inner.db).set_retention_days(days)
+    }
+
+    pub fn purge_expired(&self) -> Result<usize, DbError> {
+        lock(&self.inner.db).purge_expired(now_ms())
+    }
+
+    #[cfg(test)]
+    fn db_contains(&self, needle: &str) -> bool {
+        lock(&self.inner.db).contains_anywhere(needle)
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop_all();
+    }
+
+    fn stop_all(&mut self) {
+        if self.inner.stop.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for (_, s) in lock(&self.inner.sessions).drain() {
+            s.close();
+        }
+        self.inner.cut_all_transfers();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Messenger {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+impl Inner {
+    fn emit(&self, e: UiEvent) {
+        let _ = lock(&self.events).send(e);
+    }
+
+    fn save(&self, id: ContactId) {
+        if let Some(c) = lock(&self.book).get(id).cloned() {
+            // A failed save only loses a trust update until the next change;
+            // the in-memory book stays authoritative for this run.
+            let _ = lock(&self.db).save_contact(&c);
+        }
+        self.emit(UiEvent::ContactChanged(id));
+    }
+
+    fn update_contact<T, E>(
+        &self,
+        id: ContactId,
+        f: impl FnOnce(&mut TrustBook) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let r = f(&mut lock(&self.book))?;
+        self.save(id);
+        Ok(r)
+    }
+
+    fn observe(&self, key: PublicId, name: &str) -> ContactId {
+        let dir = self.dir.clone();
+        let (obs, before) = {
+            let mut book = lock(&self.book);
+            let before: Vec<Contact> = book.contacts().to_vec();
+            (
+                book.observe(key, name, |k| dir.address(k).is_some()),
+                before,
+            )
+        };
+        let (id, touched) = match obs {
+            Observation::Known(id) | Observation::NewContact(id) | Observation::KeyChanged(id) => {
+                (id, vec![id])
+            }
+            Observation::KeyChangeReverted { contact, newcomer } => {
+                (newcomer, vec![contact, newcomer])
+            }
+        };
+        // Save and report only what actually changed.
+        for t in touched {
+            let after = lock(&self.book).get(t).cloned();
+            let old = before.iter().find(|c| c.id == t);
+            let changed = match (old, &after) {
+                (Some(o), Some(a)) => o.name != a.name || o.state != a.state || o.key != a.key,
+                _ => true,
+            };
+            if changed {
+                self.save(t);
+            }
+        }
+        id
+    }
+
+    /// The contact, if a message may be sent to it right now.
+    fn sendable(&self, id: ContactId) -> Result<Contact, SendError> {
+        let c = lock(&self.book)
+            .get(id)
+            .cloned()
+            .ok_or(SendError::UnknownContact)?;
+        if !c.can_send() {
+            return Err(SendError::KeyChanged);
+        }
+        if self.dir.address(&c.key).is_none() {
+            return Err(SendError::Offline);
+        }
+        Ok(c)
+    }
+
+    fn drop_session(&self, key: &PublicId) {
+        if let Some(s) = lock(&self.sessions).remove(key) {
+            s.close();
+        }
+    }
+
+    /// Send `w` to contact `c`, dialling if needed and retrying once on a
+    /// fresh channel (receivers drop duplicates by id, so a retry is safe).
+    fn deliver(
+        self: &Arc<Self>,
+        c: &Contact,
+        w: &Wire,
+        needs: Option<Capabilities>,
+    ) -> Result<(), SendError> {
+        let mut last = None;
+        for _ in 0..2 {
+            let s = self.session(c)?;
+            if !self.may_send_over(c.id, &s.peer.key) {
+                return Err(SendError::KeyChanged);
+            }
+            if let Some(cap) = needs
+                && !s.peer.negotiated.supports(cap)
+            {
+                return Err(if cap == Capabilities::SECRET_MESSAGES {
+                    SendError::SecretUnsupported
+                } else {
+                    SendError::Unsupported
+                });
+            }
+            match s.send(w) {
+                Ok(()) => {
+                    self.first_contact(c.id);
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.drop_session(&c.key);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.map_or(SendError::Offline, SendError::Channel))
+    }
+
+    fn may_send_over(&self, id: ContactId, proven: &PublicId) -> bool {
+        lock(&self.book)
+            .get(id)
+            .is_some_and(|c| c.can_send_over(proven))
+    }
+
+    /// TOFU: talking to a `New` contact remembers its key.
+    fn first_contact(&self, id: ContactId) {
+        let changed = {
+            let mut b = lock(&self.book);
+            let was_new = b.get(id).is_some_and(|c| c.state == TrustState::New);
+            was_new && b.first_contact(id).is_ok()
+        };
+        if changed {
+            self.save(id);
+        }
+    }
+
+    /// The open session to `c`, or a new one.
+    fn session(self: &Arc<Self>, c: &Contact) -> Result<Arc<Session>, SendError> {
+        if let Some(s) = lock(&self.sessions).get(&c.key)
+            && s.alive.load(Ordering::SeqCst)
+        {
+            return Ok(s.clone());
+        }
+        let addr = self.dir.address(&c.key).ok_or(SendError::Offline)?;
+        match Channel::connect(addr, &self.me, Some(c.key)) {
+            Ok(ch) => Ok(self.register(ch)),
+            Err(ChannelError::KeyMismatch(m)) => {
+                // Someone else answered at the contact's address. If the real
+                // key is online somewhere else, we just had a stale address.
+                let elsewhere = self.dir.address(&c.key).is_some_and(|a| a != addr);
+                let check = lock(&self.book).check_handshake(c.id, m.actual, elsewhere);
+                if check == Ok(HandshakeCheck::KeyChanged) {
+                    self.save(c.id);
+                    self.emit(UiEvent::Composer {
+                        contact: c.id,
+                        state: Composer::KeyChanged,
+                    });
+                    return Err(SendError::KeyChanged);
+                }
+                Err(SendError::Channel(ChannelError::KeyMismatch(m)))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Keep `ch` as the session for its peer and start reading from it.
+    fn register(self: &Arc<Self>, ch: Channel) -> Arc<Session> {
+        self.register_with(ch, None)
+    }
+
+    /// Like [`Inner::register`], handling `first` (already read) before the rest.
+    fn register_with(self: &Arc<Self>, ch: Channel, first: Option<Wire>) -> Arc<Session> {
+        let (reader, writer, peer) = ch.split();
+        let key = peer.key;
+        let s = Arc::new(Session {
+            peer,
+            writer: Mutex::new(writer),
+            alive: AtomicBool::new(true),
+        });
+        if let Some(old) = lock(&self.sessions).insert(key, s.clone()) {
+            // Both sides dialled at once: keep the newest, its reader still
+            // drains the old one until it closes.
+            old.alive.store(false, Ordering::SeqCst);
+        }
+        let me = self.clone();
+        let session = s.clone();
+        std::thread::spawn(move || me.read_loop(reader, &session, first));
+        s
+    }
+
+    fn read_loop(
+        self: Arc<Self>,
+        mut reader: ChannelReader,
+        s: &Arc<Session>,
+        first: Option<Wire>,
+    ) {
+        if let Some(w) = first {
+            self.handle(s, w);
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            let Ok(bytes) = reader.recv() else { break };
+            // Malformed messages are dropped; the channel itself is intact.
+            if let Ok(w) = Wire::decode(&bytes) {
+                self.handle(s, w);
+            }
+        }
+        s.alive.store(false, Ordering::SeqCst);
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&s.peer.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, s))
+        {
+            sessions.remove(&s.peer.key);
+        }
+    }
+
+    /// The contact whose key is exactly `key`, adding a new one if the key is
+    /// unknown. `None` if the key is only a pending new key of a contact.
+    fn contact_for(&self, key: PublicId) -> Option<ContactId> {
+        if let Some(c) = lock(&self.book).contacts().iter().find(|c| c.key == key) {
+            return c.can_send_over(&key).then_some(c.id);
+        }
+        let name = self.dir.name(&key).unwrap_or_default();
+        let id = self.observe(key, &name);
+        lock(&self.book)
+            .get(id)
+            .filter(|c| c.can_send_over(&key))
+            .map(|c| c.id)
+    }
+
+    fn handle(self: &Arc<Self>, s: &Arc<Session>, w: Wire) {
+        let Some(from) = self.contact_for(s.peer.key) else {
+            return;
+        };
+        match w {
+            Wire::Msg {
+                id,
+                created_at,
+                body,
+            } => {
+                let m = StoredMessage {
+                    id: MessageId(id),
+                    contact: from,
+                    direction: Direction::Incoming,
+                    body,
+                    created_at,
+                    status: MessageStatus::Delivered,
+                };
+                let new = lock(&self.db).insert_message(&m).unwrap_or(false);
+                // Ack duplicates too: the sender may have missed our first ack.
+                let _ = s.send(&Wire::AckDelivered { id });
+                if new {
+                    self.first_contact(from);
+                    self.emit(UiEvent::Message(m));
+                }
+            }
+            Wire::AckDelivered { id } => {
+                self.receipt(from, MessageId(id), MessageStatus::Delivered)
+            }
+            Wire::AckRead { ids } => {
+                for id in ids {
+                    self.receipt(from, MessageId(id), MessageStatus::Read);
+                }
+            }
+            Wire::Secret {
+                id,
+                created_at,
+                body,
+            } => {
+                if !s.peer.negotiated.supports(Capabilities::SECRET_MESSAGES) {
+                    return;
+                }
+                let new = lock(&self.secrets).add_incoming(MessageId(id), from, body);
+                let _ = s.send(&Wire::AckDelivered { id });
+                if new {
+                    self.emit(UiEvent::SecretReceived {
+                        contact: from,
+                        id: MessageId(id),
+                        created_at,
+                    });
+                }
+            }
+            Wire::SecretOpened { id } => {
+                if lock(&self.secrets).opened(&MessageId(id), from) {
+                    self.emit(UiEvent::SecretOpened {
+                        contact: from,
+                        id: MessageId(id),
+                    });
+                }
+            }
+            Wire::ProfileGet => {
+                let p = lock(&self.profile).clone();
+                let _ = s.send(&profile_wire(&p));
+            }
+            Wire::Profile {
+                name,
+                department,
+                avatar,
+                version,
+                signature,
+            } => {
+                let Ok(signature) = <[u8; 64]>::try_from(signature) else {
+                    return;
+                };
+                let signed = SignedProfile {
+                    profile: Profile {
+                        name,
+                        department,
+                        avatar: avatar.map(AvatarHash),
+                        version,
+                    },
+                    signature,
+                };
+                self.profile_received(s, from, &signed);
+            }
+            Wire::AvatarGet { hash } => {
+                let mine = lock(&self.avatar).clone();
+                if let Some(a) = mine.filter(|a| a.hash.0 == hash) {
+                    let _ = s.send(&Wire::Avatar { hash, data: a.webp });
+                }
+            }
+            Wire::Avatar { hash, data } => {
+                self.avatar_received(from, &s.peer.key, AvatarHash(hash), &data)
+            }
+            w @ (Wire::FileOffer { .. }
+            | Wire::FileAccept { .. }
+            | Wire::FileReject { .. }
+            | Wire::FilePause { .. }
+            | Wire::FileResume { .. }
+            | Wire::FileCancel { .. }) => self.file_wire(s, from, w),
+            Wire::Unknown => {}
+        }
+    }
+
+    fn profile_received(&self, s: &Arc<Session>, from: ContactId, signed: &SignedProfile) {
+        let key = s.peer.key;
+        // A bad signature or an older version is refused; the old profile stays.
+        if lock(&self.profiles).accept(&key, signed) != Ok(true) {
+            return;
+        }
+        self.emit(UiEvent::ProfileChanged(from));
+        let Some(hash) = signed.profile.avatar else {
+            return;
+        };
+        let cached = lock(&self.avatars).get(&key, &hash);
+        let ask = lock(&self.fetcher).want(key, hash, cached.is_some(), Instant::now());
+        if let Some(path) = cached {
+            self.emit(UiEvent::AvatarReady {
+                contact: from,
+                path,
+            });
+        } else if ask {
+            let _ = s.send(&Wire::AvatarGet { hash: hash.0 });
+        }
+    }
+
+    fn avatar_received(&self, from: ContactId, key: &PublicId, hash: AvatarHash, data: &[u8]) {
+        // Only an avatar we asked for, matching the signed profile.
+        let current = lock(&self.profiles).get(key).and_then(|p| p.avatar);
+        if current != Some(hash) || !lock(&self.fetcher).take_expected(key, &hash) {
+            return;
+        }
+        let stored = verify_received_avatar(data, &hash)
+            .ok()
+            .and_then(|a| lock(&self.avatars).put(key, &hash, &a.webp).ok());
+        self.emit(match stored {
+            Some(path) => UiEvent::AvatarReady {
+                contact: from,
+                path,
+            },
+            None => UiEvent::AvatarRejected { contact: from },
+        });
+    }
+
+    fn receipt(&self, from: ContactId, id: MessageId, status: MessageStatus) {
+        if lock(&self.db)
+            .apply_receipt(id, from, status)
+            .unwrap_or(false)
+        {
+            self.emit(UiEvent::Status {
+                contact: from,
+                id,
+                status,
+            });
+        }
+    }
+
+    fn accept(self: &Arc<Self>, stream: TcpStream) {
+        let Ok(mut ch) = Channel::accept(stream, &self.me) else {
+            return;
+        };
+        let key = ch.peer().key;
+        let verified = lock(&self.book)
+            .contacts()
+            .iter()
+            .any(|c| c.key == key && c.state == TrustState::Verified);
+        if !may_connect(self.hidden.load(Ordering::SeqCst), verified) {
+            let (_, w, _) = ch.split();
+            w.close();
+            return;
+        }
+        // The dialler speaks first: a chat message, or `Open` for a
+        // transfer's data connection.
+        if ch.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err() {
+            return;
+        }
+        let Ok(first) = ch.recv() else { return };
+        if let Some(DataMsg::Open { id }) = DataMsg::decode(&first) {
+            let (reader, writer, peer) = ch.split();
+            self.receive(reader, writer, &peer, TransferId(id));
+            return;
+        }
+        if ch.set_read_timeout(None).is_err() {
+            return;
+        }
+        self.register_with(ch, Wire::decode(&first).ok());
+    }
+}
+
+fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
+    while !inner.stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let i = inner.clone();
+                // Handshakes run on their own thread so a slow peer cannot
+                // stall other connections.
+                std::thread::spawn(move || i.accept(stream));
+            }
+            Err(_) => std::thread::sleep(POLL),
+        }
+    }
+}
+
+/// Burns secrets once read for 10 s and tells their senders, and asks for
+/// avatars whose once-a-minute wait is over.
+fn secret_loop(inner: &Arc<Inner>) {
+    while !inner.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(POLL * 4);
+        let due_avatars = lock(&inner.fetcher).due(Instant::now());
+        for (key, hash) in due_avatars {
+            let id = lock(&inner.book)
+                .contacts()
+                .iter()
+                .find(|c| c.key == key)
+                .map(|c| c.id);
+            if let Some(c) = id.and_then(|id| inner.sendable(id).ok()) {
+                let _ = inner.deliver(&c, &Wire::AvatarGet { hash: hash.0 }, None);
+            }
+        }
+        inner.expire_transfers();
+        let due = lock(&inner.secrets).due(Instant::now());
+        for (id, contact) in due {
+            inner.emit(UiEvent::SecretBurned { contact, id });
+            if let Ok(c) = inner.sendable(contact) {
+                // If this fails, the sender's copy stays until it restarts;
+                // it is in memory only either way.
+                let _ = inner.deliver(&c, &Wire::SecretOpened { id: id.0 }, None);
+            }
+        }
+    }
+}
+
+fn profile_wire(p: &SignedProfile) -> Wire {
+    Wire::Profile {
+        name: p.profile.name.clone(),
+        department: p.profile.department.clone(),
+        avatar: p.profile.avatar.map(|h| h.0),
+        version: p.profile.version,
+        signature: p.signature.to_vec(),
+    }
+}
+
+/// Screen capture can be blocked for the secret-message view on this OS
+/// (Windows `SetWindowDisplayAffinity`, macOS `sharingType = none`). On
+/// Linux it cannot, and the UI shows the warning the spec asks for.
+pub const fn capture_protection_supported() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
+#[cfg(test)]
+mod tests;

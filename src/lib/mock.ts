@@ -1,0 +1,224 @@
+// In-browser stand-in for the Rust shell, used only outside Tauri (design
+// review, keyboard and contrast checks). Never shipped behaviour.
+
+type Listener = (p: any) => void;
+const listeners = new Map<string, Set<Listener>>();
+
+function emit(event: string, payload: unknown) {
+  listeners.get(event)?.forEach((f) => f(payload));
+}
+
+function kp(seed: string) {
+  let x = 0;
+  for (const ch of seed) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
+  const cells: boolean[] = [];
+  for (let r = 0; r < 7; r++)
+    for (let c = 0; c < 7; c++) {
+      const k = c < 4 ? c : 6 - c;
+      cells.push(((x >>> ((r * 4 + k) % 31)) & 1) === 1);
+    }
+  return { cells, hue: x % 360 };
+}
+
+const now = Date.now();
+const min = 60_000;
+let onboarded = new URLSearchParams(location.search).get("mock") !== "fresh";
+const me = {
+  name: onboarded ? "สมชาย" : "",
+  department: "บัญชี",
+  fingerprint: "4F2A 91C3 7D10 E8B4 0C6F A2D7 5B19 3E80",
+  keyprint: kp("me"),
+  tone: 0,
+  avatar: null as string | null,
+  port: 47800,
+};
+
+const people = [
+  ["สมหญิง ใจดี", "บัญชี", "verified", "online", "4F2A 91C3 7D10 E8B4 0C6F A2D7 5B19 3E81"],
+  ["วิทยา", "IT", "unverified", "online", "B7E1 04AF C2D9 5E10 8A3F 66B2 D041 9C7E"],
+  ["ปิยะ", "การตลาด", "key_changed", "online", "9C0D E31B 5A77 20F4 1111 2222 3333 4444"],
+  ["นภา", "HR", "verified", "away", "21F0 6B4E D8C2 0000 1111 2222 3333 4444"],
+  ["ธนา", "ฝ่ายขาย", "new", "online", "6E93 A0C4 1B58 0000 1111 2222 3333 4444"],
+  ["กมล", "คลังสินค้า", "unverified", "offline", "7A11 0B2C 3D4E 5F60 7182 93A4 B5C6 D7E8"],
+] as const;
+
+const contacts: any[] = people.map(([name, department, state, presence, fp], i) => ({
+  id: i + 1,
+  name,
+  department,
+  state,
+  presence,
+  fingerprint: fp,
+  keyprint: kp(fp),
+  avatar: null as string | null,
+  collision: null as number | null,
+  pending_fingerprint: state === "key_changed" ? "3A6C 0B91 F2E8 7D05 0000 1111 2222 3333" : null,
+  old_fingerprint: state === "key_changed" ? fp : null,
+  host: presence === "offline" ? null : `192.168.1.${20 + i}`,
+  unread: i === 0 ? 2 : 0,
+  last_at: now - i * 7 * min,
+  composer: state === "key_changed" ? "key_changed" : presence === "offline" ? "offline" : "enabled",
+}));
+
+let seq = 1;
+const msg = (contact: number, outgoing: boolean, body: string, ago: number, status = "read") => ({
+  id: String(seq++).padStart(26, "0"),
+  contact,
+  outgoing,
+  body,
+  created_at: now - ago * min,
+  status,
+});
+const chats: Record<number, any[]> = {
+  1: [
+    msg(1, false, "ส่งไฟล์รายงานเดือนนี้ให้หน่อยค่ะ", 12),
+    msg(1, true, "ได้เลยครับ กำลังส่ง", 11),
+    msg(1, false, "ขอบคุณค่ะ", 3, "delivered"),
+    msg(1, false, "ได้รับแล้วนะคะ", 2, "delivered"),
+  ],
+  2: [msg(2, false, "สวัสดีครับ ลองแอปใหม่อยู่", 40), msg(2, true, "เห็นแล้วครับ ขึ้นในเรดาร์เลย", 39)],
+  3: [msg(3, false, "ไฟล์แบนเนอร์อยู่ในโฟลเดอร์กลางนะ", 1500)],
+  4: [msg(4, false, "ประชุมบ่ายสองย้ายไปห้อง 3 นะคะ", 300)],
+};
+
+const transfers: any[] = [
+  { id: "a".repeat(32), contact: 5, outgoing: false, name: "budget-2027.xlsx", files: 1, total: 4_200_000, done: 0, status: "offered", reason: null },
+  { id: "b".repeat(32), contact: 1, outgoing: true, name: "slides-q4.pptx", files: 1, total: 61_000_000, done: 38_400_000, status: "active", reason: null, rate: 86_000_000 },
+  { id: "c".repeat(32), contact: 4, outgoing: false, name: "ภาพงานเลี้ยง", files: 214, total: 3_800_000_000, done: 1_200_000_000, status: "active", reason: null, rate: 112_000_000 },
+  { id: "d".repeat(32), contact: 2, outgoing: true, name: "contract-v3.pdf", files: 1, total: 2_400_000, done: 900_000, status: "paused", reason: null },
+  { id: "e".repeat(32), contact: 1, outgoing: true, name: "report-nov.pdf", files: 1, total: 2_100_000, done: 2_100_000, status: "done", reason: null },
+];
+
+const settings = {
+  auto_accept_verified: false,
+  avatars_verified_only: false,
+  hidden: false,
+  notifications: true,
+  lock_idle: false,
+  has_pin: false,
+  retention_days: null as number | null,
+  download_dir: "C:\\Users\\me\\Downloads",
+  interface: null as string | null,
+  interfaces: [
+    { name: "Wi-Fi", addrs: ["192.168.1.24"] },
+    { name: "Ethernet", addrs: ["10.20.0.15"] },
+  ],
+  targets: ["10.20.3.0/24"],
+  capture_protection: true,
+};
+
+let locked = false;
+let pin: string | null = null;
+
+const handlers: Record<string, (a: any) => any> = {
+  // In the browser the "path" is already an object URL from <input type=file>.
+  preview_photo: (a) => a.path,
+  core_info: () => ({ version: "0.1.0", protocol: 1 }),
+  boot_state: () => ({ onboarded, locked, me: locked ? null : me, version: "0.1.0 (mock)" }),
+  save_profile: (a) => {
+    if (!a.name?.trim()) throw "ต้องใส่ชื่อ";
+    Object.assign(me, { name: a.name.trim(), department: a.department, tone: a.tone });
+    if (a.photo_path) me.avatar = a.photo_path;
+    if (a.remove_photo) me.avatar = null;
+    onboarded = true;
+    return me;
+  },
+  contacts: () => contacts,
+  conversation: (a) => chats[a.contact] ?? [],
+  send_text: (a) => {
+    const c = contacts.find((c) => c.id === a.contact)!;
+    if (c.composer === "offline") throw "อีกฝ่ายออฟไลน์อยู่ ส่งได้เมื่อกลับมา";
+    const m = msg(a.contact, true, a.body, 0, "sent");
+    (chats[a.contact] ??= []).push(m);
+    setTimeout(() => emit("core", { kind: "status", contact: a.contact, id: m.id, status: "delivered" }), 400);
+    return m;
+  },
+  mark_read: (a) => {
+    const c = contacts.find((c) => c.id === a.contact);
+    if (c) c.unread = 0;
+  },
+  verify_info: (a) => ({
+    contact: contacts.find((c) => c.id === a.contact),
+    code: "48 27 91",
+    my_fingerprint: me.fingerprint,
+  }),
+  mark_verified: (a) => {
+    const c = contacts.find((c) => c.id === a.contact)!;
+    c.state = "verified";
+  },
+  accept_new_key: (a) => {
+    const c = contacts.find((c) => c.id === a.contact)!;
+    c.state = "unverified";
+    c.fingerprint = c.pending_fingerprint!;
+    c.pending_fingerprint = c.old_fingerprint = null;
+    c.composer = "enabled";
+  },
+  send_files: (a) => {
+    const id = Math.random().toString(16).slice(2).padEnd(32, "0");
+    const name = a.paths[0].split(/[\\/]/).pop();
+    transfers.unshift({ id, contact: a.contact, outgoing: true, name, files: a.paths.length, total: 10_000_000, done: 0, status: "offered", reason: null });
+    setTimeout(() => emit("core", { kind: "transfers" }), 0);
+    return id;
+  },
+  transfers: () => transfers,
+  transfer_action: (a) => {
+    const t = transfers.find((t) => t.id === a.id)!;
+    t.status = { accept: "active", reject: "rejected", pause: "paused", resume: "active", cancel: "cancelled" }[a.action as string];
+    if (a.action === "reject") t.reason = "declined";
+    emit("core", { kind: "transfers" });
+  },
+  send_secret: () => String(seq++).padStart(26, "0"),
+  reveal_secret: () => ({ text: "รหัส Wi-Fi ห้องประชุมใหม่คือ Meet-2027-ok ใช้ได้ถึงศุกร์นี้", protected: true }),
+  hide_secret: () => {},
+  set_capture_protection: () => true,
+  settings: () => ({ ...settings, has_pin: pin !== null }),
+  set_flag: (a) => {
+    (settings as any)[a.key] = a.on;
+  },
+  set_retention: (a) => {
+    settings.retention_days = a.days;
+  },
+  set_download_dir: (a) => {
+    settings.download_dir = a.dir;
+  },
+  set_interface: (a) => {
+    settings.interface = a.name;
+  },
+  set_target: (a) => {
+    if (!/^\d+\.\d+\.\d+\.\d+(\/\d+)?$/.test(a.target)) throw "ต้องเป็น IPv4 หรือ subnet เช่น 10.20.5.0/24";
+    settings.targets = a.add ? [...settings.targets, a.target] : settings.targets.filter((t) => t !== a.target);
+  },
+  set_pin: (a) => {
+    if (a.pin !== null && !/^\d{4,32}$/.test(a.pin)) throw "PIN ต้องเป็นตัวเลข 4-32 หลัก";
+    pin = a.pin;
+  },
+  lock_now: () => {
+    if (pin === null) return false;
+    locked = true;
+    emit("locked", true);
+    return true;
+  },
+  unlock: (a) => {
+    if (a.pin !== pin) throw "PIN ไม่ถูกต้อง";
+    locked = false;
+    emit("locked", false);
+  },
+  export_backup: () => {},
+  quick_target: () => ({ contact: contacts[0], last: chats[1].at(-1) }),
+  show_window: () => {},
+  open_chat: (a) => emit("open-chat", a.contact),
+};
+
+export const mock = {
+  async invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+    const h = handlers[cmd];
+    if (!h) throw `mock: no command ${cmd}`;
+    return h(args) as T;
+  },
+  async listen(event: string, f: Listener) {
+    if (!listeners.has(event)) listeners.set(event, new Set());
+    listeners.get(event)!.add(f);
+    return () => listeners.get(event)!.delete(f);
+  },
+  emit,
+};

@@ -1,0 +1,105 @@
+// Calls into the Rust shell. Outside Tauri (a plain browser, for design
+// checks) a small in-memory mock answers instead, so every screen can be
+// previewed and tested without the backend.
+
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen as tauriListen } from "@tauri-apps/api/event";
+import { mock } from "./mock";
+
+export type TrustState = "new" | "unverified" | "verified" | "key_changed";
+export type Presence = "online" | "away" | "offline";
+
+export interface Keyprint {
+  cells: boolean[];
+  hue: number;
+}
+
+export interface Contact {
+  id: number;
+  name: string;
+  department: string;
+  state: TrustState;
+  presence: Presence;
+  fingerprint: string;
+  keyprint: Keyprint;
+  avatar: string | null;
+  collision: number | null;
+  pending_fingerprint: string | null;
+  old_fingerprint: string | null;
+  host: string | null;
+  unread: number;
+  last_at: number;
+  composer: "enabled" | "offline" | "key_changed";
+}
+
+export interface Message {
+  id: string;
+  contact: number;
+  outgoing: boolean;
+  body: string;
+  created_at: number;
+  status: "sent" | "delivered" | "read" | "failed";
+  /** UI only: a burn-after-read secret (body is never filled). */
+  secret?: boolean;
+}
+
+export interface Me {
+  name: string;
+  department: string;
+  fingerprint: string;
+  keyprint: Keyprint;
+  tone: number;
+  avatar: string | null;
+  port: number;
+}
+
+export interface Transfer {
+  id: string;
+  contact: number;
+  outgoing: boolean;
+  name: string;
+  files: number;
+  total: number;
+  done: number;
+  status: "offered" | "active" | "paused" | "done" | "rejected" | "failed" | "cancelled";
+  reason: string | null;
+  rate?: number;
+}
+
+export interface Settings {
+  auto_accept_verified: boolean;
+  avatars_verified_only: boolean;
+  hidden: boolean;
+  notifications: boolean;
+  lock_idle: boolean;
+  has_pin: boolean;
+  retention_days: number | null;
+  download_dir: string;
+  interface: string | null;
+  interfaces: { name: string; addrs: string[] }[];
+  targets: string[];
+  capture_protection: boolean;
+}
+
+export interface Boot {
+  error?: string;
+  onboarded?: boolean;
+  locked?: boolean;
+  me?: Me | null;
+  version?: string;
+}
+
+export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return inTauri ? tauriInvoke<T>(cmd, args) : mock.invoke<T>(cmd, args ?? {});
+}
+
+export function on<T>(event: string, f: (payload: T) => void): Promise<() => void> {
+  return inTauri ? tauriListen<T>(event, (e) => f(e.payload)) : mock.listen(event, f);
+}
+
+/** Text the error came with (commands reject with a string). */
+export function why(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+}
