@@ -119,4 +119,4 @@ docs/            ผลตรวจความปลอดภัยและก
 
 ## License
 
-MIT
+MIT — ดู [LICENSE](LICENSE)
