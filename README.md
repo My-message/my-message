@@ -1,95 +1,97 @@
 # my-message
 
-โปรแกรมแชทและส่งไฟล์ภายในวง LAN แนวเดียวกับ IP Messenger แต่เข้ารหัสแบบ end-to-end และยืนยันตัวตนกันได้จริง ไม่ต้องมี server ไม่ต้องมีบัญชี และไม่ต้องต่ออินเทอร์เน็ต ใช้ได้บน Windows, macOS และ Linux
+Chat and file sharing on your local network, in the spirit of IP Messenger, but end-to-end encrypted and with real identity verification. No server, no accounts, no internet connection needed. Runs on Windows, macOS and Linux.
 
-> สถานะ: เวอร์ชัน 0.1.0 กำลังพัฒนา (change `p2p-direct-messaging` ทำแล้ว 34/44 งาน) ทดสอบใช้งานจริงแล้วบน Windows หลายเครื่องในวงเดียวกัน ส่วน macOS และ Linux ยังไม่ได้ทดสอบบนเครื่องจริง
+> Status: version 0.1.0, in development (change `p2p-direct-messaging`: 34 of 44 tasks done). Tested in real use on several Windows machines and on Linux (XFCE) on the same network. macOS has not been tested on real hardware yet.
+>
+> The app's interface is in Thai.
 
-## ⬇️ ดาวน์โหลด
+## ⬇️ Download
 
-กดลิงก์แล้วได้ตัวติดตั้งของเวอร์ชันล่าสุดทันที ไม่ต้องมีบัญชี GitHub
+Each link gets the installer for the latest version straight away. No GitHub account needed.
 
-| ระบบ | ตัวติดตั้ง |
+| System | Installer |
 | --- | --- |
-| **Windows** | [my-message-windows-x64-setup.exe](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64-setup.exe) (แนะนำ) · [.msi](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64.msi) |
-| **macOS** (Apple silicon และ Intel) | [my-message-macos.dmg](https://github.com/My-message/my-message/releases/latest/download/my-message-macos.dmg) |
-| **Linux** | [.deb](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-amd64.deb) (Ubuntu/Debian) · [.rpm](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.rpm) (Fedora) · [.AppImage](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.AppImage) (ทุก distro) |
+| **Windows** | [my-message-windows-x64-setup.exe](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64-setup.exe) (recommended) · [.msi](https://github.com/My-message/my-message/releases/latest/download/my-message-windows-x64.msi) |
+| **macOS** (Apple silicon and Intel) | [my-message-macos.dmg](https://github.com/My-message/my-message/releases/latest/download/my-message-macos.dmg) |
+| **Linux** | [.deb](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-amd64.deb) (Ubuntu/Debian) · [.rpm](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.rpm) (Fedora) · [.AppImage](https://github.com/My-message/my-message/releases/latest/download/my-message-linux-x86_64.AppImage) (any distro) |
 
-เวอร์ชันเก่าและบันทึกการเปลี่ยนแปลงอยู่ที่หน้า [Releases](https://github.com/My-message/my-message/releases) ก่อนเปิดครั้งแรกอ่าน[คำเตือนตอนติดตั้ง](#ติดตั้ง)ด้านล่างด้วย
+Older versions and release notes are on the [Releases](https://github.com/My-message/my-message/releases) page. Before the first launch, read the [install notes](#install) below.
 
-## ทำอะไรได้บ้าง
+## Features
 
-- **หาคนในวงเอง** ผ่าน mDNS ไม่ต้องตั้งค่า แสดงเป็นเรดาร์พร้อมสถานะออนไลน์ ถ้าอยู่คนละ subnet เพิ่ม IP หรือ subnet เองได้
-- **ตัวตนประจำเครื่อง** เป็นกุญแจ Ed25519 ที่สร้างบนเครื่องและเก็บใน keychain ของระบบ แสดงเป็น Keyprint (ลายประจำกุญแจ) และลายนิ้วมือ
-- **ยืนยันตัวตน** แบบ TOFU: จำกุญแจตั้งแต่ครั้งแรก, เทียบรหัส 6 หลักกับอีกฝ่ายเพื่อยืนยัน และถ้ากุญแจของใครเปลี่ยนจะขึ้นเตือนและหยุดส่งข้อความจนกว่าจะยอมรับ
-- **แชทหนึ่งต่อหนึ่ง** เข้ารหัสด้วย Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) มีสถานะส่งถึงและอ่านแล้ว
-- **ข้อความลับ** กดค้างเพื่ออ่าน นับถอยหลัง 10 วินาทีแล้วลบ และกันการจับภาพหน้าจอเท่าที่ระบบรองรับ
-- **ส่งไฟล์และโฟลเดอร์** ถึงกันโดยตรง ลากไปวางบนคนในเรดาร์หรือในห้องแชทได้ หยุดและส่งต่อได้ และตรวจความถูกต้องด้วย hash
-- **โปรไฟล์** ชื่อ แผนก และรูป ที่ถูกเซ็นด้วยกุญแจ
-- **ประวัติแชท** เก็บบนเครื่องในฐานข้อมูลที่เข้ารหัส (SQLCipher) ตั้งให้ลบอัตโนมัติได้ และล็อกแอปด้วย PIN ได้
-- **หน้าจอ desktop** มี Ctrl+K สำหรับค้นหาคนและสั่งคำสั่ง, tray, หน้าต่างตอบด่วน (Ctrl+Shift+Space), โหมดลอยตัว และการแจ้งเตือน
+- **Finds people on the network by itself** over mDNS, with no setup, shown on a radar with online status. For other subnets, add an IP address or subnet by hand.
+- **A per-device identity**: an Ed25519 key created on the device and kept in the system keychain, shown as a Keyprint (a pattern drawn from the key) and a fingerprint.
+- **Identity verification** (trust on first use): the key is remembered from the first contact, both sides compare a 6-digit code to verify, and if someone's key changes the app warns and stops sending until you accept it.
+- **One-to-one chat** encrypted with Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), with delivered and read receipts.
+- **Secret messages**: press and hold to read, deleted after a 10-second countdown, with screen-capture blocking where the system supports it.
+- **Files and folders** sent directly between devices: drop them on a person on the radar or into the chat. Transfers can be paused and resumed and are checked with a hash.
+- **Profiles** (name, department, picture) signed with the key.
+- **Chat history** kept on the device in an encrypted database (SQLCipher), with optional auto-delete and a PIN app lock.
+- **Desktop features**: Ctrl+K to find people and run commands, tray icon, a quick-reply window (Ctrl+Shift+Space), a floating dock, notifications and in-app updates.
 
-ยังไม่มี: แชทกลุ่ม, ส่งข้อความหาคนที่ออฟไลน์ และแอปมือถือ ส่วนการคุยกับ IP Messenger ตัวจริงตั้งใจไม่รองรับ เพราะโปรโตคอลเดิมไม่เข้ารหัส
+Not included yet: group chat, messages to people who are offline, and mobile apps. Talking to the original IP Messenger is deliberately not supported, because its protocol is not encrypted.
 
-## ติดตั้ง
+## Install
 
-ดาวน์โหลดจากตาราง[ด้านบน](#️-ดาวน์โหลด) บน Windows ตัว `-setup.exe` ติดตั้งให้เฉพาะผู้ใช้คนนั้น ไม่ต้องใช้สิทธิ์ admin
+Download from the table [above](#️-download). On Windows, the `-setup.exe` installs for the current user only and needs no admin rights.
 
-ตัวติดตั้งยังไม่ได้เซ็นโค้ด จึงจะเจอคำเตือนตอนเปิดครั้งแรก:
+The installers are not code-signed yet, so the first launch shows a warning:
 
-- **Windows:** หน้าจอ SmartScreen ให้กด "More info" แล้ว "Run anyway" และเมื่อ Windows Firewall ถาม ให้กด **Allow** สำหรับ Private network
-- **macOS:** ถ้าขึ้นว่าเปิดไม่ได้ ให้คลิกขวาที่แอปแล้วเลือก Open หรือรัน `xattr -dr com.apple.quarantine /Applications/my-message.app` แล้วกดอนุญาตเรื่อง Keychain (Always Allow), Local Network และ Firewall
-- **Linux:** ต้องมีตัวเก็บกุญแจ (gnome-keyring หรือ KWallet) ทำงานอยู่ บน GNOME ต้องลง extension AppIndicator ถึงจะเห็นไอคอน tray
+- **Windows:** on the SmartScreen screen, click "More info" and then "Run anyway". When Windows Firewall asks, click **Allow** for private networks.
+- **macOS:** if macOS says the app can't be opened, right-click it and choose Open, or run `xattr -dr com.apple.quarantine /Applications/my-message.app`. Then allow Keychain access (Always Allow), Local Network and the firewall.
+- **Linux:** a key store (gnome-keyring or KWallet) must be running. On GNOME, install the AppIndicator extension to see the tray icon. A downloaded `.AppImage` is not executable yet: run `chmod +x my-message-linux-x86_64.AppImage` (or tick "Allow this file to run as a program" in its properties) before opening it. If it still won't start, install FUSE: `sudo apt install libfuse2`.
 
-### อัปเดต
+### Updates
 
-แอปเช็กเวอร์ชันใหม่ตอนเปิดและทุก 6 ชั่วโมง ถ้ามีจะขึ้นแถบ "มีเวอร์ชันใหม่" มุมล่างซ้าย กด **อัปเดตเลย** แล้วแอปจะโหลด ติดตั้ง และเปิดใหม่เอง หรือกด **ไว้ทีหลัง** ก็ได้ ไฟล์อัปเดตถูกเซ็นไว้ แอปจะไม่ยอมติดตั้งไฟล์ที่ลายเซ็นไม่ตรง
+The app checks for a new version at launch and every 6 hours. When one is out, a bar appears in the bottom-left corner: **อัปเดตเลย** (update now) downloads it, installs it and restarts the app; **ไว้ทีหลัง** (later) hides the bar. Update files are signed, and the app refuses any file whose signature does not match.
 
-ใช้ได้ทุกแบบที่มีในตารางด้านบน: Windows (`.exe`/`.msi`), macOS และ Linux (`.AppImage`, `.deb`, `.rpm`)
+This works for every installer in the table above: Windows (`.exe`/`.msi`), macOS and Linux (`.AppImage`, `.deb`, `.rpm`).
 
-### เครือข่าย
+### Network
 
-| ใช้ทำอะไร | Port |
+| Used for | Port |
 | --- | --- |
-| หาเครื่องอื่น (mDNS) | UDP 5353 |
-| แชทและส่งไฟล์ | TCP/UDP 47800–47819 (ใช้ port แรกที่ว่าง) |
+| Finding other devices (mDNS) | UDP 5353 |
+| Chat and file transfer | TCP/UDP 47800–47819 (the first free port) |
 
-ถ้าเปิด firewall อยู่ ต้องเปิด port เหล่านี้สำหรับเครือข่ายภายใน ถ้าเครือข่ายบริษัทบล็อก mDNS หรืออยู่คนละ subnet ให้ไปที่ ตั้งค่า → วง LAN อื่นที่เพิ่มเอง แล้วใส่ IP หรือ subnet ของอีกฝั่ง
+If a firewall is on, open these ports for the local network. If your network blocks mDNS or the other person is on another subnet, open Settings → "วง LAN อื่นที่เพิ่มเอง" (manually added networks) and enter their IP address or subnet.
 
-### ข้อมูลเก็บที่ไหน
+### Where data is stored
 
-กุญแจส่วนตัวอยู่ใน keychain ของระบบ ประวัติแชท รูปโปรไฟล์ และค่าตั้งอยู่ที่:
+The private key is in the system keychain. Chat history, profile pictures and settings are in:
 
 - Windows: `%APPDATA%\th.internal.mymessage`
 - macOS: `~/Library/Application Support/th.internal.mymessage`
 - Linux: `~/.local/share/th.internal.mymessage`
 
-## พัฒนา
+## Development
 
-### ต้องมี
+### Requirements
 
-- Rust (stable, edition 2024) และ Node.js 22
-- เครื่องมือของแต่ละระบบตาม [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
-- **Windows:** Visual Studio Build Tools (C++) และ [Strawberry Perl](https://strawberryperl.com/) ใน PATH เพราะ OpenSSL ของ SQLCipher ถูกคอมไพล์จาก source
-- **Linux (Ubuntu 22.04 ขึ้นไป):**
+- Rust (stable, edition 2024) and Node.js 22
+- The per-system tools listed in the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+- **Windows:** Visual Studio Build Tools (C++) and [Strawberry Perl](https://strawberryperl.com/) in `PATH`, because SQLCipher's OpenSSL is compiled from source
+- **Linux (Ubuntu 22.04 or later):**
   ```sh
   sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config
   ```
 
-### คำสั่ง
+### Commands
 
 ```sh
-npm ci                  # ลง dependency ฝั่งหน้าจอ
-npm run tauri dev       # เปิดแอปแบบพัฒนา (Vite ที่ 127.0.0.1:1420)
-npm run tauri build     # สร้างตัวติดตั้งใน target/release/bundle/
+npm ci                  # install the UI dependencies
+npm run tauri dev       # run the app in development (Vite on 127.0.0.1:1420)
+npm run tauri build     # build installers into target/release/bundle/
 ```
 
-ถ้า PowerShell หา Perl ไม่เจอ ให้เพิ่มเข้า PATH ก่อน: `$env:PATH = "C:\Strawberry\perl\bin;" + $env:PATH`
+If PowerShell can't find Perl, add it to `PATH` first: `$env:PATH = "C:\Strawberry\perl\bin;" + $env:PATH`
 
-การ build ครั้งแรกนานราว 10–20 นาที เพราะต้องคอมไพล์ OpenSSL ระหว่าง `tauri dev` อย่ารัน `tauri build` ซ้อน เพราะทั้งสองใช้โฟลเดอร์ `target` เดียวกันและจะรอกันเอง
+The first build takes about 10–20 minutes because OpenSSL is compiled. Don't run `tauri build` while `tauri dev` is running: both use the same `target` folder and will wait for each other.
 
-**ลองหน้าจอในเบราว์เซอร์โดยไม่ต้องเปิดแอป:** รัน `npm run dev` แล้วเปิด http://127.0.0.1:1420 หน้าจอจะใช้ข้อมูลจำลองจาก `src/lib/mock.ts` ใส่ `?mock=fresh` เพื่อดูหน้าเปิดครั้งแรก, `?view=quick` สำหรับหน้าต่างตอบด่วน และ `?view=dock` สำหรับโหมดลอยตัว
+**Try the UI in a browser without the app:** run `npm run dev` and open http://127.0.0.1:1420. The UI then uses mock data from `src/lib/mock.ts`. Add `?mock=fresh` to see the first-run screens, `?view=quick` for the quick-reply window and `?view=dock` for the floating dock.
 
-### ตรวจก่อน push
+### Checks before pushing
 
 ```sh
 cargo fmt --all --check
@@ -98,46 +100,45 @@ cargo test --workspace --locked
 npm run check
 ```
 
-CI ([ci.yml](.github/workflows/ci.yml)) รันชุดนี้บน Linux ทุกครั้งที่ push ขึ้น `main` และทุก pull request แต่ข้าม commit ที่แก้แค่เอกสารหรือ spec เพื่อประหยัดนาที runner ถ้าจะตรวจบน Windows และ macOS ด้วย ให้กด Run workflow ในแท็บ Actions → CI แล้วติ๊ก `all_os`
+CI ([ci.yml](.github/workflows/ci.yml)) runs these on Linux for every push to `main` and every pull request, but skips commits that only touch docs or specs, to save runner minutes. To check on Windows and macOS too, go to Actions → CI → Run workflow and tick `all_os`.
 
-### ออกตัวติดตั้ง
+### Releasing
 
-workflow [release.yml](.github/workflows/release.yml) build ตัวติดตั้งทั้ง 3 ระบบ
+The [release.yml](.github/workflows/release.yml) workflow builds installers for all three systems. For a test build, go to Actions → Installers → Run workflow and download the files from Artifacts.
 
-- กด Run workflow ในแท็บ Actions → Installers แล้วดาวน์โหลดไฟล์จาก Artifacts
-ออกเวอร์ชันใหม่ให้ทุกเครื่องได้รับอัปเดต:
+To ship a new version that every installed copy picks up:
 
-1. แก้ `version` ใน [tauri.conf.json](src-tauri/tauri.conf.json) เช่นเป็น `0.2.0` แล้ว commit
-2. push tag: `git tag v0.2.0 && git push origin v0.2.0`
-3. สร้าง draft release ของ tag นั้นทันที (token ของ Actions สร้าง release เองไม่ได้ แต่แนบไฟล์ได้):
+1. Set `version` in [tauri.conf.json](src-tauri/tauri.conf.json), for example to `0.2.0`, and commit.
+2. Push a tag: `git tag v0.2.0 && git push origin v0.2.0`
+3. Create a draft release for that tag right away (the Actions token can't create releases here, but it can attach files):
    `gh release create v0.2.0 --draft --verify-tag --title "my-message v0.2.0" --notes "..."`
-4. รอ workflow เสร็จ ใน release จะมีตัวติดตั้ง สำเนาชื่อคงที่ (`my-message-windows-x64-setup.exe` ฯลฯ) และ `latest.json`
-5. กด Publish release ลิงก์ดาวน์โหลดด้านบนจะชี้ไปเวอร์ชันใหม่ และเครื่องที่ติดตั้งไว้จะเห็นแถบอัปเดต
+4. Wait for the workflow. The release then holds the installers, fixed-name copies (`my-message-windows-x64-setup.exe` and so on) and `latest.json`.
+5. Publish the release. The download links above now point to the new version, and installed copies show the update bar.
 
-การเซ็นไฟล์อัปเดตใช้ secret `TAURI_SIGNING_PRIVATE_KEY` และ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` ของ repo ห้ามทำกุญแจนี้หาย ถ้าหายต้องให้ทุกเครื่องติดตั้งใหม่เองหนึ่งครั้ง
+Update files are signed with the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Don't lose this key: without it, every device would have to reinstall by hand once.
 
-## โครงสร้างโปรเจกต์
+## Project layout
 
 ```
-app-core/        แกนหลักภาษา Rust ไม่ขึ้นกับ Tauri
-  discovery/     mDNS, การประกาศตัว, สถานะออนไลน์, subnet ที่เพิ่มเอง
-  identity/      กุญแจ, Keyprint, รหัสยืนยัน 6 หลัก, การเก็บกุญแจ
-  channel/       ช่องทางเข้ารหัสด้วย Noise
-  messaging/     ข้อความ, ข้อความลับ, ส่งไฟล์
-  transfer/      manifest, การรับไฟล์, ตรวจชื่อไฟล์และ path
-  profile/       โปรไฟล์และรูป
-  db.rs          ฐานข้อมูล SQLCipher
-  trust.rs       TOFU และสถานะการยืนยัน
-  applock.rs     ล็อกแอปด้วย PIN
-src-tauri/       ตัวแอป Tauri: คำสั่งที่หน้าจอเรียก, หน้าต่าง, tray, ปุ่มลัด, การแจ้งเตือน
-src/             หน้าจอ SvelteKit (Svelte 5)
-  lib/components/  เรดาร์, แชท, ศูนย์ส่งไฟล์, Ctrl+K, ตั้งค่า, หน้าล็อก ฯลฯ
-openspec/        spec และ design ของงาน (OpenSpec)
-docs/            ผลตรวจความปลอดภัยและการเข้าถึง
+app-core/        Rust core, independent of Tauri
+  discovery/     mDNS, announcements, online status, manually added subnets
+  identity/      keys, Keyprint, 6-digit verification code, key storage
+  channel/       Noise-encrypted channel
+  messaging/     messages, secret messages, file transfer
+  transfer/      manifests, receiving files, file name and path checks
+  profile/       profiles and pictures
+  db.rs          SQLCipher database
+  trust.rs       trust on first use and verification state
+  applock.rs     PIN app lock
+src-tauri/       Tauri app: commands for the UI, windows, tray, shortcuts, notifications, updates
+src/             SvelteKit UI (Svelte 5)
+  lib/components/  radar, chat, transfer center, Ctrl+K, settings, lock screen, etc.
+openspec/        specs and design (OpenSpec)
+docs/            security and accessibility reviews
 ```
 
-รายละเอียดการออกแบบและเหตุผลอยู่ใน [openspec/changes/p2p-direct-messaging/design.md](openspec/changes/p2p-direct-messaging/design.md) ส่วนผลตรวจอยู่ใน [docs/security-check.md](docs/security-check.md) และ [docs/accessibility-check.md](docs/accessibility-check.md)
+Design decisions and their reasons are in [openspec/changes/p2p-direct-messaging/design.md](openspec/changes/p2p-direct-messaging/design.md). Review results are in [docs/security-check.md](docs/security-check.md) and [docs/accessibility-check.md](docs/accessibility-check.md).
 
 ## License
 
-MIT — ดู [LICENSE](LICENSE)
+MIT — see [LICENSE](LICENSE)
