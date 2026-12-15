@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Shown in macOS's Local Network prompt. Without it macOS may block
+	     mDNS and LAN connections without ever asking the user. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>my-message ใช้เครือข่ายภายในเพื่อหาเพื่อนร่วมงานในวง LAN และส่งข้อความกับไฟล์ถึงกันโดยตรง</string>
+	<!-- The mDNS service the app announces and browses. -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_mymsg._tcp</string>
+	</array>
+</dict>
+</plist>
