@@ -27,6 +27,8 @@ Older versions and release notes are on the [Releases](https://github.com/My-mes
 - **Secret messages**: press and hold to read, deleted after a 10-second countdown, with screen-capture blocking where the system supports it.
 - **Send to several people at once**, as in IP Messenger: Ctrl+click people on the radar or in the list (or press "ส่งถึงหลายคน"), then write one message or attach files. Each person gets it as a normal message in their own chat and does not see who else got it; dropping files on one of the chosen people sends them to all of them.
 - **Messages and files to people who are offline**: they wait on your device, encrypted, and are sent by themselves in the order you wrote them as soon as the other person is back online. Waiting items can be cancelled, and after 7 days they are marked as failed and can be sent again. There is no server, so your app has to keep running until then (closing the window keeps it in the tray). Secret messages are only sent while the other person is online.
+- **Paste screenshots**: press Win+Shift+S (or copy any image), then Ctrl+V in the chat. A preview shows first; press Enter or "ส่งภาพ" to send it as a PNG file.
+- **Files in the chat**: every file you send or receive shows in that person's chat with its status, accept and decline buttons, and a thumbnail for images (click it to open the image).
 - **Files and folders** sent directly between devices: drop them on a person on the radar or into the chat. Transfers can be paused and resumed and are checked with a hash.
 - **Profiles** (name, department, picture) signed with the key.
 - **Chat history** kept on the device in an encrypted database (SQLCipher), with optional auto-delete and a PIN app lock.
@@ -72,6 +74,8 @@ The private key is in the system keychain. Chat history, profile pictures and se
 - macOS: `~/Library/Application Support/th.internal.mymessage`
 - Linux: `~/.local/share/th.internal.mymessage`
 
+Pasted images are kept in the `pasted` folder there, so the chat can still show what you sent. With auto-delete on, they are removed with the rest of the history.
+
 ## Development
 
 ### Requirements
@@ -105,7 +109,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 npm run check
+npm run test:e2e
 ```
+
+`npm run test:e2e` runs the UI tests in [tests/e2e](tests/e2e) with Playwright. They drive the page in Chromium against the in-memory mock (the same one `npm run dev` uses outside Tauri), so they need no second device. Run `npx playwright install chromium` once first.
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs these on Linux for every push to `main` and every pull request, but skips commits that only touch docs or specs, to save runner minutes. To check on Windows and macOS too, go to Actions → CI → Run workflow and tick `all_os`.
 

@@ -204,7 +204,10 @@ impl Messenger {
                     built = Some(manifest::build(sources)?);
                 }
                 let (entries, files) = built.clone().expect("built above");
-                match self.inner.offer_built(&c, entries, files) {
+                match self
+                    .inner
+                    .offer_built(&c, entries, files, sources.first().cloned())
+                {
                     Err(SendError::Offline | SendError::Channel(_)) => {}
                     r => {
                         out.push((id, r));
@@ -319,7 +322,7 @@ impl Inner {
         sources: &[PathBuf],
     ) -> Result<TransferId, SendError> {
         let (entries, files) = manifest::build(sources)?;
-        self.offer_built(c, entries, files)
+        self.offer_built(c, entries, files, sources.first().cloned())
     }
 
     /// Send an offer for a manifest that was already built (and hashed).
@@ -328,6 +331,7 @@ impl Inner {
         c: &Contact,
         entries: Vec<ManifestEntry>,
         files: Vec<PathBuf>,
+        picked: Option<PathBuf>,
     ) -> Result<TransferId, SendError> {
         let id = TransferId::random();
         let t = Transfer {
@@ -345,7 +349,8 @@ impl Inner {
             pumping: false,
             incoming: None,
             receiving: false,
-            local_path: None,
+            // The first thing picked: the history then knows where it is.
+            local_path: picked,
         };
         lock(&self.transfers).insert(id, t);
         let offer = Wire::FileOffer { id: id.0, entries };

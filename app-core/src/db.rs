@@ -870,9 +870,22 @@ impl Database {
             return Ok(0);
         };
         let cutoff = now.saturating_sub(i64::from(days) * MS_PER_DAY);
-        Ok(self
+        let messages = self
             .conn
-            .execute("DELETE FROM messages WHERE created_at < ?1", [cutoff])?)
+            .execute("DELETE FROM messages WHERE created_at < ?1", [cutoff])?;
+        // File history goes too: it shows in the chat next to the messages.
+        let transfers = self
+            .conn
+            .execute("DELETE FROM transfers WHERE updated_at < ?1", [cutoff])?;
+        Ok(messages + transfers)
+    }
+
+    /// The cutoff (ms since epoch) before which history is deleted, if
+    /// retention is on.
+    pub fn retention_cutoff(&self, now: i64) -> Result<Option<i64>, DbError> {
+        Ok(self
+            .retention_days()?
+            .map(|d| now.saturating_sub(i64::from(d) * MS_PER_DAY)))
     }
 }
 
@@ -1321,6 +1334,47 @@ mod tests {
             .query_row("PRAGMA secure_delete", [], |r| r.get(0))
             .unwrap();
         assert_eq!(secure, 1);
+    }
+
+    #[test]
+    fn retention_deletes_old_file_history_too() {
+        let t = TempDb::new("ret-files");
+        let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
+        db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+        let now = now_ms();
+        let rec = |id: u8, at: i64| TransferRecord {
+            id: [id; 16],
+            contact: ContactId(1),
+            outgoing: true,
+            name: format!("f{id}.png"),
+            size: 1,
+            manifest_hash: [0; 32],
+            done_bytes: 1,
+            status: 3,
+            local_path: None,
+            created_at: at,
+            updated_at: at,
+        };
+        db.save_transfer(&rec(1, now - 40 * MS_PER_DAY)).unwrap();
+        db.save_transfer(&rec(2, now - MS_PER_DAY)).unwrap();
+
+        // Off: nothing goes.
+        assert_eq!(db.purge_expired(now).unwrap(), 0);
+        assert_eq!(db.transfers().unwrap().len(), 2);
+
+        db.set_retention_days(Some(30)).unwrap();
+        assert_eq!(db.purge_expired(now).unwrap(), 1);
+        let left: Vec<_> = db
+            .transfers()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(left, ["f2.png"]);
+        assert_eq!(
+            db.retention_cutoff(now).unwrap(),
+            Some(now - 30 * MS_PER_DAY)
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { tick } from "svelte";
-  import type { Contact, Message } from "../api";
-  import { STATE, time } from "../util";
+  import { tick, untrack } from "svelte";
+  import { call, type Contact, type Message, type Transfer } from "../api";
+  import { size, STATE, time, transferLine } from "../util";
   import Avatar from "./Avatar.svelte";
   import SecretCard from "./SecretCard.svelte";
 
@@ -16,6 +16,10 @@
     verify,
     cancel,
     retry,
+    files = [],
+    sendImage,
+    fileAction,
+    cancelFile,
   }: {
     contact: Contact;
     messages: Message[];
@@ -30,7 +34,109 @@
     cancel: (id: string) => void;
     /** Put a failed message back in the queue. */
     retry: (id: string) => void;
+    /** Files sent to or received from this person (`chat_files`). */
+    files?: Transfer[];
+    /** Send a pasted image: base64 of the image, and the local time. */
+    sendImage: (data: string, stamp: string) => Promise<string | null>;
+    /** accept / reject an offer, as in the transfer center. */
+    fileAction: (id: string, action: string) => void;
+    /** Cancel a file offer still waiting to be sent. */
+    cancelFile: (id: string) => void;
   } = $props();
+
+  type Row = { at: number; m: Message; f?: undefined } | { at: number; f: Transfer; m?: undefined };
+  const rows = $derived<Row[]>(
+    [
+      ...messages.map((m) => ({ at: m.created_at, m })),
+      ...files.map((f) => ({ at: f.created_at ?? 0, f })),
+    ].sort((a, b) => a.at - b.at),
+  );
+
+  // A pasted image waits here until the person sends or drops it.
+  let pasted = $state<{ blob: Blob; url: string; w: number; h: number } | null>(null);
+  let sendingImage = $state(false);
+
+  function dropPasted() {
+    if (pasted) URL.revokeObjectURL(pasted.url);
+    pasted = null;
+  }
+
+  function onPaste(e: ClipboardEvent) {
+    const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"));
+    const blob = item?.getAsFile();
+    if (!blob) return; // text: paste as usual
+    e.preventDefault();
+    error = "";
+    if (blob.size > 20 * 1024 * 1024) {
+      error = "ภาพใหญ่เกิน 20 MB";
+      return;
+    }
+    dropPasted();
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      if (pasted?.url === url) pasted = { ...pasted, w: img.naturalWidth, h: img.naturalHeight };
+    };
+    img.src = url;
+    pasted = { blob, url, w: 0, h: 0 };
+  }
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+  function stamp(d = new Date()) {
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}.${pad(d.getSeconds())}`;
+  }
+
+  function base64(blob: Blob): Promise<string> {
+    return new Promise((ok, fail) => {
+      const r = new FileReader();
+      r.onload = () => ok(String(r.result).split(",", 2)[1] ?? "");
+      r.onerror = () => fail(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+
+  async function sendPasted() {
+    if (!pasted || sendingImage || keyChanged) return;
+    if (secretMode) {
+      error = "ภาพส่งเป็นข้อความลับไม่ได้ ปิดโหมดข้อความลับก่อน";
+      return;
+    }
+    sendingImage = true;
+    error = "";
+    try {
+      const r = await sendImage(await base64(pasted.blob), stamp());
+      if (r) error = r;
+      else dropPasted();
+    } catch {
+      error = "อ่านภาพไม่ได้";
+    } finally {
+      sendingImage = false;
+      input?.focus();
+    }
+  }
+
+  // Thumbnails: asked for once each, when the card scrolls into view.
+  let thumbs = $state<Record<string, string | null>>({});
+  function thumb(node: HTMLElement, id: string) {
+    const io = new IntersectionObserver((es) => {
+      if (!es.some((e) => e.isIntersecting) || id in thumbs) return;
+      io.disconnect();
+      thumbs[id] = null;
+      call<string | null>("image_thumb", { id })
+        .then((u) => (thumbs[id] = u ?? ""))
+        .catch(() => (thumbs[id] = ""));
+    });
+    io.observe(node);
+    return { destroy: () => io.disconnect() };
+  }
+
+  async function openImage(id: string) {
+    try {
+      await call("open_file", { id });
+    } catch (e) {
+      error = String(e);
+    }
+  }
 
   let draft = $state("");
   let error = $state("");
@@ -53,15 +159,21 @@
   $effect(() => {
     // Scroll to the newest message when the list grows or the chat changes.
     void messages.length;
-    void contact.id;
+    void files.length;
+    void contactId;
     tick().then(() => list?.scrollTo({ top: list.scrollHeight }));
   });
 
+  // Only a different person resets the composer: the contact object is
+  // replaced whenever the list reloads (a message arrives, someone comes
+  // online), and that must not wipe what is being typed.
+  const contactId = $derived(contact.id);
   $effect(() => {
-    void contact.id;
+    void contactId;
     draft = "";
     error = "";
     secretMode = false;
+    untrack(dropPasted);
   });
 
   // Secrets are never queued: leave secret mode when the person goes offline.
@@ -71,6 +183,7 @@
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
+    if (pasted) return void sendPasted();
     const text = draft.trim();
     if (!text || keyChanged || (offline && secretMode)) return;
     error = "";
@@ -117,7 +230,45 @@
   {/if}
 
   <ol class="msgs" bind:this={list} aria-label="ข้อความ" aria-live="polite">
-    {#each messages as m (m.id)}
+    {#each rows as r (r.m ? r.m.id : `f${r.f.id}`)}
+      {#if r.f}
+        {@const f = r.f}
+        {@const l = transferLine(f)}
+        <li class:me={f.outgoing}>
+          <div class="file" style="--c:{l.color}">
+            {#if f.image}
+              {#if thumbs[f.id]}
+                <button type="button" class="shot" onclick={() => openImage(f.id)} aria-label="เปิดภาพ {f.name}">
+                  <img src={thumbs[f.id]} alt={f.name} />
+                </button>
+              {:else}
+                <div class="shot none" use:thumb={f.id}>{thumbs[f.id] === "" ? "ไม่พบไฟล์" : "…"}</div>
+              {/if}
+            {/if}
+            <div class="frow">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z"></path><path d="M14 3v6h6"></path></svg>
+              <span class="fname">{f.name}</span>
+              <span class="fsize">{f.files && f.files > 1 ? `${f.files} ไฟล์ · ` : ""}{size(f.total)}</span>
+            </div>
+            <span class="fstate">{l.text}</span>
+            {#if f.status === "active" || f.status === "paused"}
+              <div class="bar" aria-hidden="true"><span style="width:{l.pct}%"></span></div>
+            {/if}
+            {#if !f.outgoing && f.status === "offered"}
+              <div class="fbtns">
+                <button type="button" class="btn small primary" onclick={() => fileAction(f.id, "accept")}>รับไฟล์</button>
+                <button type="button" class="btn small" onclick={() => fileAction(f.id, "reject")}>ปฏิเสธ</button>
+              </div>
+            {:else if f.outbox && f.status === "queued"}
+              <div class="fbtns">
+                <button type="button" class="link" aria-label="ยกเลิกไฟล์ที่รอส่ง {f.name}" onclick={() => cancelFile(f.id)}>ยกเลิก</button>
+              </div>
+            {/if}
+          </div>
+          {#if f.created_at}<span class="meta">{time(f.created_at)}</span>{/if}
+        </li>
+      {:else}
+      {@const m = r.m}
       <li class:me={m.outgoing}>
         {#if m.secret && !m.outgoing}
           <SecretCard id={m.id} from={contact.name} gone={m.status === "read"} />
@@ -140,6 +291,7 @@
           </span>
         {/if}
       </li>
+      {/if}
     {:else}
       <li class="empty">ยังไม่มีข้อความ เริ่มคุยได้เลย ข้อความเข้ารหัสระหว่างเครื่องต่อเครื่อง</li>
     {/each}
@@ -147,6 +299,18 @@
 
   {#if dropping}
     <div class="dropzone" aria-hidden="true">ปล่อยเพื่อส่งไฟล์ให้ {contact.name}</div>
+  {/if}
+
+  {#if pasted}
+    <div class="pasted" role="group" aria-label="ภาพที่วาง">
+      <img src={pasted.url} alt="ภาพที่วาง" />
+      <div class="col">
+        <b>ส่งภาพนี้ให้ {contact.name}?</b>
+        <span class="muted small">{pasted.w ? `${pasted.w}×${pasted.h} · ` : ""}{size(pasted.blob.size)} · Enter เพื่อส่ง · Esc เพื่อยกเลิก</span>
+      </div>
+      <button type="button" class="btn small primary" disabled={sendingImage || keyChanged} onclick={sendPasted}>{sendingImage ? "กำลังส่ง…" : "ส่งภาพ"}</button>
+      <button type="button" class="btn small" onclick={() => { dropPasted(); input?.focus(); }}>ยกเลิก</button>
+    </div>
   {/if}
 
   <form class="composer" onsubmit={submit}>
@@ -164,6 +328,14 @@
       {placeholder}
       maxlength="32768"
       autocomplete="off"
+      onpaste={onPaste}
+      onkeydown={(e) => {
+        if (e.key === "Escape" && pasted) {
+          e.preventDefault();
+          e.stopPropagation();
+          dropPasted();
+        }
+      }}
     />
     <button
       type="button"
@@ -177,12 +349,111 @@
     >
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 018 0v3"></path></svg>
     </button>
-    <button type="submit" class="btn primary send" disabled={keyChanged || !draft.trim()}>ส่ง</button>
+    <button type="submit" class="btn primary send" disabled={keyChanged || (!draft.trim() && !pasted)}>ส่ง</button>
   </form>
   {#if error}<p class="err pad" role="alert">{error}</p>{/if}
 </section>
 
 <style>
+  .file {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: min(360px, 80%);
+    padding: 10px 12px;
+    border: 1px solid var(--line3);
+    border-left: 3px solid var(--c);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  .me .file {
+    align-self: flex-end;
+  }
+  .frow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .fname {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .fsize,
+  .fstate {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .fstate {
+    color: var(--c);
+  }
+  .bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--line3);
+    overflow: hidden;
+  }
+  .bar span {
+    display: block;
+    height: 100%;
+    background: var(--c);
+  }
+  .fbtns {
+    display: flex;
+    gap: 8px;
+  }
+  .shot {
+    display: block;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    overflow: hidden;
+    background: none;
+    cursor: zoom-in;
+  }
+  .shot img {
+    display: block;
+    max-width: 100%;
+    max-height: 240px;
+  }
+  .shot.none {
+    display: grid;
+    place-items: center;
+    height: 72px;
+    background: var(--line);
+    color: var(--muted);
+    font-size: 12px;
+    cursor: default;
+  }
+  .pasted {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 24px;
+    padding: 10px 12px;
+    border: 1px solid var(--accent-dim);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  .pasted img {
+    width: 72px;
+    height: 48px;
+    object-fit: cover;
+    border-radius: 6px;
+  }
+  .small {
+    font-size: 12px;
+  }
+  .pasted .col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
   .chat {
     position: relative;
     flex: 1;

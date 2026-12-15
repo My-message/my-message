@@ -776,7 +776,6 @@ impl Messenger {
         s.has_incoming(&id) || s.has_outgoing(&id)
     }
 
-    /// Delete history past the retention setting. Run at start and hourly.
     /// Per contact: unread incoming messages and time of the newest message.
     pub fn chat_summaries(&self) -> Result<Vec<(ContactId, u32, i64)>, DbError> {
         lock(&self.inner.db).chat_summaries()
@@ -803,8 +802,16 @@ impl Messenger {
         lock(&self.inner.db).set_retention_days(days)
     }
 
+    /// Delete history past the retention setting. The desktop shell runs
+    /// it at start, hourly and when the setting changes.
     pub fn purge_expired(&self) -> Result<usize, DbError> {
         lock(&self.inner.db).purge_expired(now_ms())
+    }
+
+    /// Before this time (ms since epoch) history is deleted, if retention
+    /// is on.
+    pub fn retention_cutoff(&self) -> Result<Option<i64>, DbError> {
+        lock(&self.inner.db).retention_cutoff(now_ms())
     }
 
     #[cfg(test)]

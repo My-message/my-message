@@ -18,6 +18,8 @@
   let contacts = $state<Contact[]>([]);
   let selected = $state<number | null>(null);
   let messages = $state<Message[]>([]);
+  /** Files sent to or received from the open chat. */
+  let files = $state<Transfer[]>([]);
   /** Secrets received this session, per contact (never stored). */
   let secrets = $state<Record<number, Message[]>>({});
   let transfers = $state<Transfer[]>([]);
@@ -55,6 +57,12 @@
     const m = await call<Message[]>("conversation", { contact: id }).catch(() => []);
     if (selected === id) messages = m;
   }
+  async function loadFiles() {
+    if (selected === null) return void (files = []);
+    const id = selected;
+    const f = await call<Transfer[]>("chat_files", { contact: id }).catch(() => null);
+    if (f && selected === id) files = f;
+  }
   async function loadTransfers() {
     const fresh = await call<Transfer[]>("transfers").catch(() => transfers);
     // Keep the last known rate; it only arrives with progress events.
@@ -84,6 +92,8 @@
   $effect(() => {
     void selected;
     loadMessages().then(markRead);
+    files = [];
+    loadFiles();
   });
 
   function say(t: string) {
@@ -114,6 +124,7 @@
             break;
           case "outbox":
             loadTransfers();
+            loadFiles();
             loadContacts();
             break;
           case "secret":
@@ -127,9 +138,11 @@
             break;
           case "progress":
             transfers = transfers.map((t) => (t.id === p.id ? { ...t, done: p.done, total: p.total, rate: p.rate, status: "active" } : t));
+            files = files.map((t) => (t.id === p.id ? { ...t, done: p.done, total: p.total, status: "active" } : t));
             break;
           case "transfers":
             loadTransfers();
+            loadFiles();
             break;
           case "bad_name":
             say(`ไม่รับไฟล์ชื่อ "${p.path}" เพราะชื่อหรือที่อยู่ไม่ปลอดภัย`);
@@ -228,6 +241,36 @@
           : `${c?.name} ออฟไลน์อยู่ จะส่งคำขอส่งไฟล์ให้เมื่ออีกฝ่ายกลับมา`,
       );
       loadTransfers();
+      loadFiles();
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  async function sendImage(data: string, stamp: string) {
+    if (selected === null) return null;
+    try {
+      await call("send_pasted_image", { contact: selected, data, stamp });
+      loadTransfers();
+      loadFiles();
+      loadContacts();
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
+  async function fileAction(id: string, action: string) {
+    try {
+      await call("transfer_action", { id, action });
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  async function cancelFile(id: string) {
+    try {
+      await call("cancel_outbox_file", { id });
     } catch (e) {
       say(why(e));
     }
@@ -406,6 +449,10 @@
         verify={() => openVerify(current!.id)}
         cancel={cancelMessage}
         retry={retryMessage}
+        {files}
+        {sendImage}
+        {fileAction}
+        {cancelFile}
       />
     {:else}
       <div class="empty">

@@ -74,11 +74,17 @@ export interface Transfer {
     // Outbox only: waiting for an offline person, or given up.
     | "queued"
     | "source_gone"
-    | "expired";
+    | "expired"
+    // History only: it had not finished when the app last closed.
+    | "interrupted";
   reason?: string | null;
   rate?: number;
   /** A file offer still in the outbox (not yet sent to the person). */
   outbox?: boolean;
+  /** `chat_files` only: when it started (ms since epoch). */
+  created_at?: number;
+  /** `chat_files` only: one image file, complete, shown as a thumbnail. */
+  image?: boolean;
 }
 
 export interface Settings {

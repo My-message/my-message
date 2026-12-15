@@ -1,6 +1,6 @@
 <script lang="ts">
   import { call, why, type Contact, type Transfer } from "../api";
-  import { size } from "../util";
+  import { size, transferLine } from "../util";
   import Avatar from "./Avatar.svelte";
 
   let {
@@ -38,42 +38,7 @@
     }
   }
 
-  const REASON: Record<string, string> = {
-    declined: "ถูกปฏิเสธ",
-    busy: "อีกฝ่ายมีคำขอค้างเยอะ",
-    bad_name: "ชื่อไฟล์ไม่ถูกต้อง",
-    hash: "ไฟล์ไม่ตรงกับต้นทาง",
-    disk: "อ่านหรือเขียนไฟล์ไม่ได้",
-    protocol: "ข้อมูลผิดรูปแบบ",
-    timeout: "การเชื่อมต่อไม่กลับมาใน 10 นาที",
-  };
-
-  function line(t: Transfer) {
-    const pct = t.total ? Math.floor((t.done / t.total) * 100) : 100;
-    const dir = t.outgoing ? "ส่ง" : "รับ";
-    switch (t.status) {
-      case "queued":
-        return { text: "รอส่ง · จะส่งเมื่ออีกฝ่ายออนไลน์", color: "#F5B84A", pct: 0 };
-      case "source_gone":
-        return { text: "ส่งไม่ได้ · ไฟล์ต้นทางหายหรือถูกแก้ไข", color: "#FF8A7D", pct: 0 };
-      case "expired":
-        return { text: "ส่งไม่สำเร็จ · รอเกิน 7 วัน", color: "#FF8A7D", pct: 0 };
-      case "offered":
-        return { text: t.outgoing ? "รออีกฝ่ายกดรับ" : "รอคุณกดรับ", color: "#F5B84A", pct };
-      case "active":
-        return { text: `กำลัง${dir} ${pct}%`, color: t.outgoing ? "#3DD6B5" : "#7FB8FF", pct };
-      case "paused":
-        return { text: "หยุดชั่วคราว", color: "#9AA4B2", pct };
-      case "done":
-        return { text: "เสร็จแล้ว · hash ตรง", color: "#8FE3A1", pct: 100 };
-      case "rejected":
-        return { text: REASON[t.reason ?? ""] ?? "ถูกปฏิเสธ", color: "#FF8A7D", pct };
-      case "failed":
-        return { text: `ล้มเหลว · ${REASON[t.reason ?? ""] ?? ""}`, color: "#FF8A7D", pct };
-      default:
-        return { text: "ยกเลิกแล้ว", color: "#9AA4B2", pct };
-    }
-  }
+  const line = transferLine;
 </script>
 
 <div class="tc">

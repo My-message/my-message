@@ -92,7 +92,7 @@ fn an_accepted_file_arrives_with_a_matching_hash() {
     let (a, b, b_at_a, _) = pair();
     let bytes = data(5 * MIB + 123, 2);
     let f = a.file("data.bin", &bytes);
-    let id = a.m.send_files(b_at_a, &[f]).unwrap();
+    let id = a.m.send_files(b_at_a, std::slice::from_ref(&f)).unwrap();
     b.offered();
     b.m.accept_transfer(id, &b.inbox()).unwrap();
 
@@ -107,9 +107,16 @@ fn an_accepted_file_arrives_with_a_matching_hash() {
     assert_eq!(h.len(), 1);
     assert_eq!(h[0].status, TransferStatus::Done.code());
     assert_eq!(h[0].size, bytes.len() as u64);
+    let sent = &a.m.transfer_history().unwrap()[0];
+    assert_eq!(sent.status, TransferStatus::Done.code());
+    // Each side knows where its copy is: the source, and what arrived.
     assert_eq!(
-        a.m.transfer_history().unwrap()[0].status,
-        TransferStatus::Done.code()
+        sent.local_path.as_deref(),
+        Some(f.display().to_string().as_str())
+    );
+    assert_eq!(
+        h[0].local_path.as_deref(),
+        Some(paths[0].display().to_string().as_str())
     );
 }
 

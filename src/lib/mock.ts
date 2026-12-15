@@ -102,7 +102,17 @@ const transfers: any[] = [
   { id: "c".repeat(32), contact: 4, outgoing: false, name: "ภาพงานเลี้ยง", files: 214, total: 3_800_000_000, done: 1_200_000_000, status: "active", reason: null, rate: 112_000_000 },
   { id: "d".repeat(32), contact: 2, outgoing: true, name: "contract-v3.pdf", files: 1, total: 2_400_000, done: 900_000, status: "paused", reason: null },
   { id: "e".repeat(32), contact: 1, outgoing: true, name: "report-nov.pdf", files: 1, total: 2_100_000, done: 2_100_000, status: "done", reason: null },
+  { id: "f".repeat(32), contact: 1, outgoing: false, name: "ภาพหน้าจอ 2026-12-15 09.12.40.png", files: 1, total: 240_000, done: 240_000, status: "done", reason: null },
+  { id: "9".repeat(32), contact: 1, outgoing: false, name: "ภาพที่ถูกย้ายไปแล้ว.png", files: 1, total: 120_000, done: 120_000, status: "done", reason: null },
 ];
+// When each transfer started; the rest default to an hour ago.
+const started: Record<string, number> = {};
+// Pasted images, so their thumbnails show what was pasted.
+const pastedData: Record<string, string> = {};
+const demoThumb =
+  "data:image/svg+xml;base64," +
+  btoa('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#1d2a3a"/><rect x="20" y="20" width="180" height="16" fill="#3dd6b5"/><rect x="20" y="50" width="280" height="10" fill="#5b6b80"/><rect x="20" y="70" width="240" height="10" fill="#5b6b80"/></svg>');
+const isImage = (t: any) => t.status === "done" && t.files === 1 && /\.(png|jpe?g|webp)$/i.test(t.name);
 
 const settings = {
   auto_accept_verified: false,
@@ -235,6 +245,43 @@ const handlers: Record<string, (a: any) => any> = {
     emit("core", { kind: "outbox", contact: t.contact });
   },
   transfers: () => transfers,
+  chat_files: (a) =>
+    transfers
+      .filter((t) => t.contact === a.contact)
+      .map((t) => ({ ...t, created_at: started[t.id] ?? Date.now() - 3_600_000, image: isImage(t) }))
+      .sort((x, y) => x.created_at - y.created_at),
+  send_pasted_image: (a) => {
+    if (!/^\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d$/.test(a.stamp)) throw "bad stamp";
+    const id = Math.random().toString(16).slice(2).padEnd(32, "0");
+    const offline = contacts.find((c) => c.id === a.contact)?.composer === "offline";
+    started[id] = Date.now();
+    pastedData[id] = `data:image/png;base64,${a.data}`;
+    transfers.unshift({ id, contact: a.contact, outgoing: true, name: `ภาพหน้าจอ ${a.stamp}.png`, files: 1, total: Math.floor((a.data.length * 3) / 4), done: 0, status: offline ? "queued" : "offered", reason: null, outbox: offline });
+    setTimeout(() => {
+      if (offline) {
+        recount(a.contact);
+        return emit("core", { kind: "outbox", contact: a.contact });
+      }
+      emit("core", { kind: "transfers" });
+      // The other side accepts a moment later.
+      setTimeout(() => {
+        const t = transfers.find((t) => t.id === id);
+        if (t && t.status === "offered") Object.assign(t, { status: "done", done: t.total });
+        emit("core", { kind: "transfers" });
+      }, 1200);
+    }, 0);
+    return id;
+  },
+  image_thumb: (a) => {
+    const t = transfers.find((t) => t.id === a.id);
+    if (!t) throw "ไม่พบไฟล์นี้";
+    if (t.name.includes("ย้าย")) return null;
+    return pastedData[a.id] ?? demoThumb;
+  },
+  open_file: (a) => {
+    const t = transfers.find((t) => t.id === a.id);
+    if (!t || !isImage(t)) throw "เปิดได้เฉพาะไฟล์ภาพ";
+  },
   transfer_action: (a) => {
     const t = transfers.find((t) => t.id === a.id)!;
     t.status = { accept: "active", reject: "rejected", pause: "paused", resume: "active", cancel: "cancelled" }[a.action as string];

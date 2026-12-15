@@ -2,10 +2,13 @@
 //! quick-reply shortcut and notifications.
 
 mod core;
+mod pasted;
 
 use crate::core::{Core, keys, lock};
 use app_core::applock;
-use app_core::db::{Direction, MessageId, MessageStatus, StoredMessage};
+use app_core::db::{
+    Direction, MessageId, MessageStatus, OutboxFile, OutboxStatus, StoredMessage, TransferRecord,
+};
 use app_core::discovery::{Presence, PresenceEvent, list_interfaces};
 use app_core::identity::PublicId;
 use app_core::messaging::{Composer, PhotoChange, TransferInfo, UiEvent};
@@ -13,6 +16,7 @@ use app_core::transfer::{FailReason, RejectReason, TransferId, TransferStatus};
 use app_core::trust::{Contact, ContactId, TrustState};
 use base64::Engine;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,6 +27,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt as _;
 
 /// What every command gets: the running core, or why it could not start.
 type Shared = Result<Arc<Core>, String>;
@@ -484,6 +489,201 @@ async fn send_files(app: AppHandle, contact: u64, paths: Vec<String>) -> Res<Str
     .map_err(err)?
 }
 
+/// An image pasted into the chat with `contact`: kept as a PNG in the app's
+/// data folder and sent like any file (queued while they are offline).
+/// `stamp` is the sender's local time, `YYYY-MM-DD HH.MM.SS`.
+#[tauri::command]
+async fn send_pasted_image(
+    app: AppHandle,
+    contact: u64,
+    data: String,
+    stamp: String,
+) -> Res<String> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    if !pasted::valid_stamp(&stamp) {
+        return Err("bad stamp".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let png = pasted::to_png(&data)?;
+        let dir = pasted::dir(&c.data_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("บันทึกภาพไม่ได้: {e}"))?;
+        let path = pasted::free_path(&dir, &stamp);
+        std::fs::write(&path, png).map_err(|e| format!("บันทึกภาพไม่ได้: {e}"))?;
+        match c
+            .messenger
+            .send_files(ContactId(contact), std::slice::from_ref(&path))
+        {
+            Ok(id) => Ok(id.to_hex()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(send_error(e))
+            }
+        }
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Everything sent to or received from one person, for their chat: live
+/// transfers, the history of earlier ones, and offers still waiting.
+#[tauri::command]
+fn chat_files(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let history = c.messenger.transfer_history().map_err(err)?;
+    Ok(chat_file_list(
+        ContactId(contact),
+        &history,
+        &c.messenger.transfers(),
+        &c.messenger.outbox(),
+        now_ms(),
+    ))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// One list, oldest first, each id once. A live transfer has the newest
+/// status; the history adds the time and anything from before a restart.
+fn chat_file_list(
+    who: ContactId,
+    history: &[TransferRecord],
+    live: &[TransferInfo],
+    outbox: &[OutboxFile],
+    now: i64,
+) -> Vec<Value> {
+    let live: HashMap<[u8; 16], &TransferInfo> = live
+        .iter()
+        .filter(|t| t.contact == who)
+        .map(|t| (t.id.0, t))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out: Vec<(i64, Value)> = Vec::new();
+    for r in history.iter().filter(|r| r.contact == who) {
+        seen.insert(r.id);
+        let v = match live.get(&r.id) {
+            Some(t) => transfer(t),
+            None => json!({
+                "id": TransferId(r.id).to_hex(),
+                "contact": who.0,
+                "outgoing": r.outgoing,
+                "name": r.name,
+                "files": null,
+                "total": r.size,
+                "done": r.done_bytes,
+                "status": history_status(r.status),
+                "reason": null,
+            }),
+        };
+        out.push((r.created_at, v));
+    }
+    for (id, t) in &live {
+        if !seen.contains(id) {
+            out.push((now, transfer(t)));
+        }
+    }
+    for f in outbox.iter().filter(|f| f.contact == who) {
+        out.push((f.created_at, outbox_file(f)));
+    }
+    out.sort_by_key(|(at, _)| *at);
+    out.into_iter()
+        .map(|(at, mut v)| {
+            let image = v["status"] == "done"
+                && v["files"].as_u64().is_none_or(|n| n == 1)
+                && v["name"].as_str().is_some_and(pasted::looks_like_image);
+            v["created_at"] = json!(at);
+            v["image"] = json!(image);
+            v
+        })
+        .collect()
+}
+
+/// Status of a transfer known only from the history. One that had not
+/// finished stopped when the app last closed.
+fn history_status(code: u8) -> &'static str {
+    match code {
+        3 => "done",
+        4 => "rejected",
+        5 => "failed",
+        6 => "cancelled",
+        _ => "interrupted",
+    }
+}
+
+/// Where the history says a transfer's file is (the source for one we
+/// sent, the received copy otherwise).
+fn transfer_path(c: &Core, id: &str) -> Res<PathBuf> {
+    path_in(&c.messenger.transfer_history().map_err(err)?, id)
+}
+
+fn path_in(history: &[TransferRecord], id: &str) -> Res<PathBuf> {
+    let id = transfer_id(id)?.0;
+    history
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "ไม่พบไฟล์นี้".to_string())?
+        .local_path
+        .clone()
+        .map(PathBuf::from)
+        .ok_or_else(|| "ไม่พบไฟล์".to_string())
+}
+
+/// A small picture of an image in the chat, or `null` when the file is gone.
+/// Only files in the transfer history can be read this way.
+#[tauri::command]
+async fn image_thumb(app: AppHandle, id: String) -> Res<Option<String>> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let path = match transfer_path(&c, &id) {
+        Ok(p) => p,
+        Err(e) if e == "ไม่พบไฟล์" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    tauri::async_runtime::spawn_blocking(move || Ok(pasted::thumbnail(&path).map(|w| data_url(&w))))
+        .await
+        .map_err(err)?
+}
+
+/// Open an image from the chat with the system's viewer. Images only:
+/// anything else someone sent could be a program.
+#[tauri::command]
+fn open_file(app: AppHandle, id: String) -> Res<()> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let path = transfer_path(&c, &id)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    if !name.as_deref().is_some_and(pasted::looks_like_image) {
+        return Err("เปิดได้เฉพาะไฟล์ภาพ".into());
+    }
+    if !path.is_file() {
+        return Err("ไม่พบไฟล์".into());
+    }
+    app.opener()
+        .open_path(path.display().to_string(), None::<&str>)
+        .map_err(|e| format!("เปิดไฟล์ไม่ได้: {e}"))
+}
+
+/// Delete history past the retention setting, and pasted images as old,
+/// except those still waiting to be sent. At start, hourly and when the
+/// setting changes.
+fn purge_history(c: &Core) {
+    let _ = c.messenger.purge_expired();
+    if let Ok(Some(cutoff)) = c.messenger.retention_cutoff() {
+        let keep: HashSet<PathBuf> = c
+            .messenger
+            .outbox()
+            .into_iter()
+            .filter(|f| f.status == OutboxStatus::Waiting)
+            .flat_map(|f| f.picked.into_iter().map(PathBuf::from))
+            .collect();
+        pasted::purge(&pasted::dir(&c.data_dir), cutoff, &keep);
+    }
+}
+
 /// Offer the same files to several people: one result per person.
 #[tauri::command]
 async fn send_files_many(
@@ -531,7 +731,6 @@ fn transfers(s: State<'_, Shared>) -> Res<Vec<Value>> {
 
 /// A file offer waiting for an offline contact, shaped like a transfer.
 fn outbox_file(f: &app_core::db::OutboxFile) -> Value {
-    use app_core::db::OutboxStatus;
     let name = f
         .picked
         .first()
@@ -706,7 +905,7 @@ fn set_retention(s: State<'_, Shared>, days: Option<u32>) -> Res<()> {
     let c = core(&s)?;
     c.unlocked()?;
     c.messenger.set_retention_days(days).map_err(err)?;
-    let _ = c.messenger.purge_expired();
+    purge_history(&c);
     Ok(())
 }
 
@@ -1098,6 +1297,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .arg(AUTOSTART_ARG)
@@ -1131,6 +1331,13 @@ pub fn run() {
             }
             if let Ok(c) = &shared {
                 forward_events(app.handle().clone(), c.clone());
+                let c2 = c.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        purge_history(&c2);
+                        std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
+                });
                 if c.onboarded()
                     && let Err(e) = start_discovery(app.handle(), c)
                 {
@@ -1170,6 +1377,10 @@ pub fn run() {
             send_text,
             send_text_many,
             send_files_many,
+            send_pasted_image,
+            chat_files,
+            image_thumb,
+            open_file,
             cancel_message,
             retry_message,
             cancel_outbox_file,
@@ -1202,4 +1413,106 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHO: ContactId = ContactId(7);
+
+    fn rec(id: u8, name: &str, status: u8, at: i64) -> TransferRecord {
+        TransferRecord {
+            id: [id; 16],
+            contact: WHO,
+            outgoing: true,
+            name: name.into(),
+            size: 10,
+            manifest_hash: [0; 32],
+            done_bytes: 10,
+            status,
+            local_path: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    fn live(id: u8, name: &str, files: usize, status: TransferStatus) -> TransferInfo {
+        TransferInfo {
+            id: TransferId([id; 16]),
+            contact: WHO,
+            outgoing: false,
+            name: name.into(),
+            files,
+            total: 10,
+            done: 4,
+            status,
+        }
+    }
+
+    #[test]
+    fn chat_files_are_merged_once_each_and_in_time_order() {
+        let mut someone_else = rec(9, "theirs.png", 3, 50);
+        someone_else.contact = ContactId(8);
+        let history = [
+            rec(1, "old.png", 3, 100),
+            rec(2, "now.zip", 1, 300),
+            someone_else,
+        ];
+        // id 2 is live: its status wins over the history row.
+        let live = [
+            live(2, "now.zip", 1, TransferStatus::Paused),
+            live(3, "fresh.jpg", 1, TransferStatus::Done),
+        ];
+        let outbox = [OutboxFile {
+            id: [4; 16],
+            contact: WHO,
+            picked: vec!["C:/p/waiting.png".into()],
+            files: vec![],
+            created_at: 200,
+            status: OutboxStatus::Waiting,
+        }];
+        let v = chat_file_list(WHO, &history, &live, &outbox, 1000);
+        let names: Vec<_> = v.iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["old.png", "waiting.png", "now.zip", "fresh.jpg"]);
+        assert_eq!(v[2]["status"], "paused");
+        assert_eq!(v[2]["done"], 4);
+        assert_eq!(v[0]["image"], true);
+        assert_eq!(v[1]["image"], false, "not sent yet");
+        assert_eq!(v[3]["image"], true);
+        assert_eq!(v[3]["created_at"], 1000);
+    }
+
+    #[test]
+    fn unfinished_history_shows_as_interrupted_and_folders_are_not_images() {
+        let history = [rec(1, "a.png", 1, 1), rec(2, "b.png", 6, 2)];
+        let live = [live(5, "shots.png", 3, TransferStatus::Done)];
+        let v = chat_file_list(WHO, &history, &live, &[], 9);
+        assert_eq!(v[0]["status"], "interrupted");
+        assert_eq!(v[1]["status"], "cancelled");
+        assert_eq!(v[2]["image"], false, "three files, not one image");
+    }
+
+    #[test]
+    fn only_files_in_the_history_can_be_looked_up() {
+        let mut with_path = rec(1, "a.png", 3, 1);
+        with_path.local_path = Some("C:/x/a.png".into());
+        let history = [with_path, rec(2, "b.png", 3, 2)];
+        assert_eq!(
+            path_in(&history, &"01".repeat(16)).unwrap(),
+            PathBuf::from("C:/x/a.png")
+        );
+        // Known but no path (sent before paths were kept): "not found", so
+        // the thumbnail is just missing.
+        assert_eq!(path_in(&history, &"02".repeat(16)).unwrap_err(), "ไม่พบไฟล์");
+        assert_eq!(path_in(&history, &"03".repeat(16)).unwrap_err(), "ไม่พบไฟล์นี้");
+        assert!(path_in(&history, "../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn transfer_ids_must_be_well_formed() {
+        assert!(transfer_id("zz").is_err());
+        assert!(transfer_id(&"g".repeat(32)).is_err());
+        assert_eq!(transfer_id(&"01".repeat(16)).unwrap().0, [1; 16]);
+    }
 }
