@@ -106,7 +106,8 @@ fn a_message_arrives_within_a_second_and_is_delivered() {
     let (a, b, b_at_a, a_at_b) = pair();
     let start = Instant::now();
     let sent = a.m.send_text(b_at_a, "สวัสดีสมหญิง").unwrap();
-    assert_eq!(sent.status, MessageStatus::Sent);
+    // Every message goes through the queue; the pump sends it at once.
+    assert_eq!(sent.status, MessageStatus::Queued);
     assert_eq!(sent.id.0[..6], new_message_id(sent.created_at).0[..6]);
 
     let got = b
@@ -188,7 +189,7 @@ fn opening_the_chat_sends_a_read_receipt() {
 }
 
 #[test]
-fn offline_peer_disables_the_composer_and_refuses_new_messages() {
+fn offline_peer_keeps_the_composer_and_queues_messages_but_not_secrets() {
     let (a, b, b_at_a, _) = pair();
     assert_eq!(a.m.composer(b_at_a), Composer::Enabled);
 
@@ -201,17 +202,21 @@ fn offline_peer_disables_the_composer_and_refuses_new_messages() {
             state: Composer::Offline
         })
     );
+    let queued = a.m.send_text(b_at_a, "hello?").unwrap();
+    assert_eq!(queued.status, MessageStatus::Queued);
     assert!(matches!(
-        a.m.send_text(b_at_a, "hello?"),
+        a.m.send_secret(b_at_a, "psst-offline"),
         Err(SendError::Offline)
     ));
-    assert!(matches!(
-        a.m.send_secret(b_at_a, "psst"),
-        Err(SendError::Offline)
-    ));
+    assert!(!a.m.db_contains("psst-offline"), "secrets are never queued");
+    let conv = a.m.conversation(b_at_a).unwrap();
+    assert_eq!(conv.len(), 1);
+    assert_eq!(conv[0].status, MessageStatus::Queued);
+    assert_eq!(a.m.pending(b_at_a), 1);
     assert!(
-        a.m.conversation(b_at_a).unwrap().is_empty(),
-        "nothing queued"
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::Message(_)))
+            .is_none(),
+        "nothing sent while offline"
     );
 
     a.dir.set(b.key, b.addr(), "Somying");
@@ -223,7 +228,13 @@ fn offline_peer_disables_the_composer_and_refuses_new_messages() {
             state: Composer::Enabled
         })
     );
-    a.m.send_text(b_at_a, "back").unwrap();
+    assert!(
+        b.wait(
+            SEC * 2,
+            |e| matches!(e, UiEvent::Message(m) if m.body == "hello?")
+        )
+        .is_some()
+    );
 }
 
 #[test]
@@ -292,15 +303,10 @@ fn a_fake_key_at_the_contacts_address_blocks_sending() {
     a.dir.set(b.key, mallory.addr(), "Somying");
     drop(b);
 
-    let err = a.m.send_text(b_at_a, "are you there?").unwrap_err();
-    assert!(matches!(err, SendError::KeyChanged), "{err:?}");
-    assert!(matches!(
-        a.m.contact(b_at_a).unwrap().state,
-        TrustState::KeyChanged(_)
-    ));
-    assert_eq!(a.m.composer(b_at_a), Composer::KeyChanged);
+    // Queued; the pump's attempt meets the wrong key and stops there.
+    let waiting = a.m.send_text(b_at_a, "are you there?").unwrap();
     assert!(
-        a.wait(SEC, |e| matches!(
+        a.wait(SEC * 2, |e| matches!(
             e,
             UiEvent::Composer {
                 state: Composer::KeyChanged,
@@ -310,9 +316,19 @@ fn a_fake_key_at_the_contacts_address_blocks_sending() {
         .is_some()
     );
     assert!(matches!(
-        a.m.send_text(b_at_a, "again"),
-        Err(SendError::KeyChanged)
+        a.m.contact(b_at_a).unwrap().state,
+        TrustState::KeyChanged(_)
     ));
+    assert_eq!(a.m.composer(b_at_a), Composer::KeyChanged);
+    // More messages still wait, and nothing goes out while the key changed.
+    a.m.send_text(b_at_a, "again").unwrap();
+    a.m.inner.pump_once();
+    let conv = a.m.conversation(b_at_a).unwrap();
+    assert!(
+        conv.iter()
+            .filter(|m| m.id == waiting.id || m.body == "again")
+            .all(|m| m.status == MessageStatus::Queued)
+    );
     // Mallory received nothing.
     assert!(
         mallory
@@ -543,4 +559,175 @@ fn a_contact_can_be_verified_before_any_message() {
     assert_eq!(a.m.verification_code(b_at_a).unwrap().len(), 8);
     a.m.mark_verified(b_at_a).unwrap();
     assert_eq!(a.m.contact(b_at_a).unwrap().state, TrustState::Verified);
+}
+
+// ----- outgoing queue (offline-delivery) ----------------------------------
+
+fn bodies_from(n: &Node, contact: ContactId) -> Vec<String> {
+    n.m.conversation(contact)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect()
+}
+
+fn status_of(n: &Node, contact: ContactId, id: MessageId) -> MessageStatus {
+    n.m.conversation(contact)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap()
+        .status
+}
+
+/// Wait until `id` reaches `want` at `n`, polling the database.
+fn until_status(n: &Node, contact: ContactId, id: MessageId, want: MessageStatus) -> bool {
+    let end = Instant::now() + SEC * 10;
+    while Instant::now() < end {
+        if status_of(n, contact, id) == want {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn go_offline(a: &Node, b: &Node) {
+    a.dir.remove(&b.key);
+    a.m.presence_changed(&b.key);
+}
+
+fn come_back(a: &Node, b: &Node) {
+    a.dir.set(b.key, b.addr(), "Somying");
+    a.m.presence_changed(&b.key);
+}
+
+#[test]
+fn queued_messages_arrive_in_order_when_the_contact_comes_back() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    go_offline(&a, &b);
+    let sent: Vec<_> = ["หนึ่ง", "สอง", "สาม"]
+        .iter()
+        .map(|t| {
+            std::thread::sleep(Duration::from_millis(3)); // distinct times
+            a.m.send_text(b_at_a, t).unwrap()
+        })
+        .collect();
+    assert_eq!(a.m.pending(b_at_a), 3);
+    assert_eq!(a.m.pending_total(), 3);
+
+    let start = Instant::now();
+    come_back(&a, &b);
+    for m in &sent {
+        assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    }
+    assert!(start.elapsed() < SEC * 10);
+    assert_eq!(bodies_from(&b, a_at_b), ["หนึ่ง", "สอง", "สาม"]);
+    // The recipient keeps the time each was written.
+    let got = b.m.conversation(a_at_b).unwrap();
+    assert!(
+        got.iter()
+            .zip(&sent)
+            .all(|(g, s)| g.created_at == s.created_at)
+    );
+    assert_eq!(a.m.pending(b_at_a), 0);
+}
+
+#[test]
+fn a_changed_key_holds_the_queue_until_the_user_accepts_it() {
+    let (a, b, b_at_a, _) = pair();
+    a.m.mark_verified(b_at_a).unwrap();
+    // Bob is gone; "Bob" comes back with another key.
+    let newbob = node("newbob");
+    let a_at_new = newbob.sees(&a, "Somchai");
+    a.m.inner.drop_session(&b.key);
+    a.dir.set(b.key, newbob.addr(), "Somying");
+    drop(b);
+
+    let m = a.m.send_text(b_at_a, "รอก่อน").unwrap();
+    assert!(
+        a.wait(SEC * 2, |e| matches!(
+            e,
+            UiEvent::Composer {
+                state: Composer::KeyChanged,
+                ..
+            }
+        ))
+        .is_some()
+    );
+    a.m.inner.pump_once();
+    assert_eq!(status_of(&a, b_at_a, m.id), MessageStatus::Queued);
+    assert!(
+        newbob
+            .wait(SEC / 2, |e| matches!(e, UiEvent::Message(_)))
+            .is_none()
+    );
+
+    // The user accepts the new key: the queue goes out to it.
+    a.dir.set(newbob.key, newbob.addr(), "Somying");
+    a.m.accept_new_key(b_at_a).unwrap();
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    assert_eq!(bodies_from(&newbob, a_at_new), ["รอก่อน"]);
+}
+
+#[test]
+fn cancelled_messages_never_leave_and_old_ones_expire_and_can_be_retried() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    go_offline(&a, &b);
+    let gone = a.m.send_text(b_at_a, "ยกเลิกแล้ว").unwrap();
+    assert_eq!(a.m.cancel_message(gone.id).unwrap(), b_at_a);
+    assert!(matches!(
+        a.m.cancel_message(gone.id),
+        Err(SendError::NotQueued)
+    ));
+
+    // A message written 8 days ago expires on the next pump pass.
+    let old = StoredMessage {
+        id: new_message_id(1),
+        contact: b_at_a,
+        direction: Direction::Outgoing,
+        body: "เก่ามาก".into(),
+        created_at: now_ms() - 8 * 86_400_000,
+        status: MessageStatus::Queued,
+    };
+    lock(&a.m.inner.db).insert_message(&old).unwrap();
+    a.m.inner.pump_once();
+    assert_eq!(status_of(&a, b_at_a, old.id), MessageStatus::Failed);
+    assert!(a.wait(SEC, |e| matches!(e, UiEvent::Status { id, status: MessageStatus::Failed, .. } if *id == old.id)).is_some());
+
+    // Retry puts it back; it goes out once the contact is back.
+    let back = a.m.retry_message(old.id).unwrap();
+    assert_eq!(back.status, MessageStatus::Queued);
+    come_back(&a, &b);
+    assert!(until_status(&a, b_at_a, old.id, MessageStatus::Delivered));
+    assert_eq!(bodies_from(&b, a_at_b), ["เก่ามาก"]);
+}
+
+#[test]
+fn a_full_queue_refuses_more() {
+    let (a, b, b_at_a, _) = pair();
+    go_offline(&a, &b);
+    for i in 0..MAX_QUEUED {
+        a.m.send_text(b_at_a, &format!("{i}")).unwrap();
+    }
+    assert!(matches!(
+        a.m.send_text(b_at_a, "one too many"),
+        Err(SendError::QueueFull)
+    ));
+}
+
+#[test]
+fn sending_again_after_a_lost_ack_shows_the_message_once() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let m = a.m.send_text(b_at_a, "ครั้งเดียว").unwrap();
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+
+    // As if the ack was lost and the connection dropped: back in the queue.
+    a.m.inner.drop_session(&b.key);
+    lock(&a.m.inner.db)
+        .set_message_status(m.id, MessageStatus::Queued)
+        .unwrap();
+    a.m.inner.wake();
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    assert_eq!(bodies_from(&b, a_at_b), ["ครั้งเดียว"]);
 }

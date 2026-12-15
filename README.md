@@ -25,12 +25,13 @@ Older versions and release notes are on the [Releases](https://github.com/My-mes
 - **Identity verification** (trust on first use): the key is remembered from the first contact, both sides compare a 6-digit code to verify, and if someone's key changes the app warns and stops sending until you accept it.
 - **One-to-one chat** encrypted with Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), with delivered and read receipts.
 - **Secret messages**: press and hold to read, deleted after a 10-second countdown, with screen-capture blocking where the system supports it.
+- **Messages and files to people who are offline**: they wait on your device, encrypted, and are sent by themselves in the order you wrote them as soon as the other person is back online. Waiting items can be cancelled, and after 7 days they are marked as failed and can be sent again. There is no server, so your app has to keep running until then (closing the window keeps it in the tray). Secret messages are only sent while the other person is online.
 - **Files and folders** sent directly between devices: drop them on a person on the radar or into the chat. Transfers can be paused and resumed and are checked with a hash.
 - **Profiles** (name, department, picture) signed with the key.
 - **Chat history** kept on the device in an encrypted database (SQLCipher), with optional auto-delete and a PIN app lock.
 - **Desktop features**: Ctrl+K to find people and run commands, tray icon, a quick-reply window (Ctrl+Shift+Space), a floating dock, notifications and in-app updates.
 
-Not included yet: group chat, messages to people who are offline, and mobile apps. Talking to the original IP Messenger is deliberately not supported, because its protocol is not encrypted.
+Not included yet: group chat and mobile apps. Talking to the original IP Messenger is deliberately not supported, because its protocol is not encrypted.
 
 ## Install
 

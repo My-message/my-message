@@ -73,6 +73,7 @@ fn status_name(s: MessageStatus) -> &'static str {
         MessageStatus::Delivered => "delivered",
         MessageStatus::Read => "read",
         MessageStatus::Failed => "failed",
+        MessageStatus::Queued => "queued",
     }
 }
 
@@ -179,6 +180,7 @@ fn contact_json(c: &Core, ct: &Contact, summary: Option<(u32, i64)>) -> Value {
         "host": c.address(&ct.key).map(|a| a.ip().to_string()),
         "unread": unread,
         "last_at": last_at,
+        "pending": c.messenger.pending(ct.id),
         "composer": match c.messenger.composer(ct.id) {
             Composer::Enabled => "enabled",
             Composer::Offline => "offline",
@@ -355,13 +357,35 @@ async fn send_text(app: AppHandle, contact: u64, body: String) -> Res<Value> {
 fn send_error(e: app_core::messaging::SendError) -> String {
     use app_core::messaging::SendError as E;
     match e {
-        E::Offline => "อีกฝ่ายออฟไลน์อยู่ ส่งได้เมื่อกลับมา".into(),
+        E::Offline => "อีกฝ่ายออฟไลน์อยู่ ข้อความลับส่งได้เฉพาะตอนอีกฝ่ายออนไลน์".into(),
+        E::QueueFull => "มีข้อความรอส่งหาคนนี้มากเกินไป รอให้อีกฝ่ายกลับมาก่อน".into(),
+        E::NotQueued => "ข้อความนี้ไม่ได้รอส่งแล้ว".into(),
         E::KeyChanged => "กุญแจของคนนี้เปลี่ยน ต้องตัดสินใจก่อนส่ง".into(),
         E::TooLong => "ข้อความยาวเกินไป".into(),
         E::SecretUnsupported => "แอปของอีกฝ่ายยังไม่รองรับข้อความลับ".into(),
         E::Unsupported => "แอปของอีกฝ่ายยังไม่รองรับการส่งไฟล์".into(),
         other => other.to_string(),
     }
+}
+
+#[tauri::command]
+fn cancel_message(s: State<'_, Shared>, id: String) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .cancel_message(message_id(&id)?)
+        .map(|_| ())
+        .map_err(send_error)
+}
+
+#[tauri::command]
+fn retry_message(s: State<'_, Shared>, id: String) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .retry_message(message_id(&id)?)
+        .map(|m| message(&m))
+        .map_err(send_error)
 }
 
 #[tauri::command]
@@ -435,9 +459,47 @@ async fn send_files(app: AppHandle, contact: u64, paths: Vec<String>) -> Res<Str
 fn transfers(s: State<'_, Shared>) -> Res<Vec<Value>> {
     let c = core(&s)?;
     c.unlocked()?;
+    // Waiting file offers first (newest first), then real transfers.
+    let mut out: Vec<Value> = c.messenger.outbox().iter().rev().map(outbox_file).collect();
     let mut v = c.messenger.transfers();
     v.reverse();
-    Ok(v.iter().map(transfer).collect())
+    out.extend(v.iter().map(transfer));
+    Ok(out)
+}
+
+/// A file offer waiting for an offline contact, shaped like a transfer.
+fn outbox_file(f: &app_core::db::OutboxFile) -> Value {
+    use app_core::db::OutboxStatus;
+    let name = f
+        .picked
+        .first()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    json!({
+        "id": TransferId(f.id).to_hex(),
+        "contact": f.contact.0,
+        "outgoing": true,
+        "name": name,
+        "files": f.files.len(),
+        "total": f.files.iter().map(|s| s.size).sum::<u64>(),
+        "done": 0,
+        "status": match f.status {
+            OutboxStatus::Waiting => "queued",
+            OutboxStatus::SourceGone => "source_gone",
+            OutboxStatus::Expired => "expired",
+        },
+        "outbox": true,
+    })
+}
+
+#[tauri::command]
+fn cancel_outbox_file(s: State<'_, Shared>, id: String) -> Res<()> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    c.messenger
+        .cancel_outbox_file(transfer_id(&id)?.0)
+        .map_err(send_error)
 }
 
 #[tauri::command]
@@ -840,6 +902,9 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                 UiEvent::TransferReceived { .. }
                 | UiEvent::Transfer { .. }
                 | UiEvent::TransferResumed { .. } => json!({ "kind": "transfers" }),
+                UiEvent::OutboxChanged(contact) => {
+                    json!({ "kind": "outbox", "contact": contact.0 })
+                }
                 UiEvent::Composer { .. }
                 | UiEvent::ContactChanged(_)
                 | UiEvent::ProfileChanged(_)
@@ -854,6 +919,37 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
             }
         }
     });
+}
+
+/// Quit from the tray. Waiting messages and files are only sent while the
+/// app runs, so ask first when there are any. (Closing the window only hides
+/// it to the tray and keeps sending, so it never asks.)
+fn quit_app(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let waiting = app
+        .try_state::<Shared>()
+        .and_then(|s| core(&s).ok())
+        .map_or(0, |c| c.messenger.pending_total());
+    if waiting == 0 {
+        app.exit(0);
+        return;
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(format!(
+            "ยังมี {waiting} รายการรอส่ง ถ้าออกจากแอปตอนนี้ จะถูกส่งเมื่อเปิดแอปครั้งถัดไปและอีกฝ่ายออนไลน์\n\nปิดหน้าต่างแทนได้ แอปจะอยู่ใน tray และส่งต่อให้เอง"
+        ))
+        .title("ออกจาก my-message?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "ออกจากแอป".into(),
+            "ยกเลิก".into(),
+        ))
+        .show(move |yes| {
+            if yes {
+                handle.exit(0);
+            }
+        });
 }
 
 fn tray(app: &tauri::App) -> tauri::Result<()> {
@@ -880,7 +976,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = show_window(app.clone(), "dock".into(), true);
             }
             "quick" => toggle_quick(app),
-            "quit" => app.exit(0),
+            "quit" => quit_app(app),
             _ => {}
         })
         .on_tray_icon_event(|t, e| {
@@ -964,6 +1060,9 @@ pub fn run() {
             contacts,
             conversation,
             send_text,
+            cancel_message,
+            retry_message,
+            cancel_outbox_file,
             mark_read,
             verify_info,
             mark_verified,

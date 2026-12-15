@@ -27,9 +27,13 @@ pub fn keychain_store() -> KeychainStore {
 }
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const MS_PER_DAY: i64 = 86_400_000;
+
+/// How long an outgoing message or file offer may wait for its recipient
+/// before it is marked failed.
+pub const QUEUE_EXPIRY_MS: i64 = 7 * MS_PER_DAY;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -77,8 +81,11 @@ pub enum MessageStatus {
     Sent,
     Delivered,
     Read,
-    /// Outgoing, the peer was offline and it could not be delivered.
+    /// Outgoing, could not be delivered and is no longer retried (waited
+    /// too long, or from a version without the queue).
     Failed,
+    /// Outgoing, waiting in the queue for the recipient to be reachable.
+    Queued,
 }
 
 impl MessageStatus {
@@ -88,6 +95,7 @@ impl MessageStatus {
             Self::Delivered => 1,
             Self::Read => 2,
             Self::Failed => 3,
+            Self::Queued => 4,
         }
     }
 
@@ -97,6 +105,7 @@ impl MessageStatus {
             1 => Self::Delivered,
             2 => Self::Read,
             3 => Self::Failed,
+            4 => Self::Queued,
             _ => return None,
         })
     }
@@ -129,6 +138,62 @@ pub struct StoredMessage {
     pub body: String,
     pub created_at: i64,
     pub status: MessageStatus,
+}
+
+/// State of a file offer waiting for an offline recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxStatus {
+    Waiting,
+    /// A source file was moved, deleted or changed before it could be offered.
+    SourceGone,
+    /// Waited longer than [`QUEUE_EXPIRY_MS`].
+    Expired,
+}
+
+impl OutboxStatus {
+    fn code(self) -> i64 {
+        match self {
+            Self::Waiting => 0,
+            Self::SourceGone => 1,
+            Self::Expired => 2,
+        }
+    }
+
+    fn from_code(c: i64) -> Option<Self> {
+        Some(match c {
+            0 => Self::Waiting,
+            1 => Self::SourceGone,
+            2 => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+/// One file the user chose, as it was when queued, so a change before
+/// sending can be noticed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutboxSource {
+    pub path: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+/// A file offer waiting for its recipient: what the user picked (files and
+/// folders, as picked) and every file inside them, with size and time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxFile {
+    pub id: [u8; 16],
+    pub contact: ContactId,
+    pub picked: Vec<String>,
+    pub files: Vec<OutboxSource>,
+    pub created_at: i64,
+    pub status: OutboxStatus,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OutboxSources {
+    picked: Vec<String>,
+    files: Vec<OutboxSource>,
 }
 
 pub struct Database {
@@ -211,6 +276,9 @@ impl Database {
         }
         if found < 1 {
             self.conn.execute_batch(SCHEMA_V1)?;
+        }
+        if found < 2 {
+            self.conn.execute_batch(SCHEMA_V2)?;
         }
         Ok(())
     }
@@ -305,9 +373,25 @@ impl Database {
         Ok(())
     }
 
+    /// Change an outgoing message's status only if it is still `from`.
+    /// Returns whether it changed, so a racing cancel or ack wins.
+    pub fn move_status(
+        &self,
+        id: MessageId,
+        from: MessageStatus,
+        to: MessageStatus,
+    ) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET status = ?3 WHERE id = ?1 AND outgoing = 1 AND status = ?2",
+            params![id.0.as_slice(), from.code(), to.code()],
+        )? == 1)
+    }
+
     /// Apply a receipt from `contact` to one of our outgoing messages. Only
-    /// moves forward (sent -> delivered -> read; a failed message that the
-    /// peer did get moves too). Returns whether the status changed.
+    /// moves forward (sent -> delivered -> read). A failed or queued message
+    /// that the peer did get moves too: the ack can arrive after a dropped
+    /// connection put the message back in the queue. Returns whether the
+    /// status changed.
     pub fn apply_receipt(
         &self,
         id: MessageId,
@@ -317,15 +401,224 @@ impl Database {
         let n = self.conn.execute(
             "UPDATE messages SET status = ?3
              WHERE id = ?1 AND peer_id = ?2 AND outgoing = 1
-               AND (status < ?3 OR status = ?4)",
+               AND (status < ?3 OR status IN (?4, ?5))",
             params![
                 id.0.as_slice(),
                 contact.0 as i64,
                 status.code(),
-                MessageStatus::Failed.code()
+                MessageStatus::Failed.code(),
+                MessageStatus::Queued.code()
             ],
         )?;
         Ok(n == 1)
+    }
+
+    // ----- outgoing queue ----------------------------------------------
+
+    /// How many messages wait in the queue for `contact`.
+    pub fn queued_count(&self, contact: ContactId) -> Result<u32, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM messages WHERE peer_id = ?1 AND outgoing = 1 AND status = ?2",
+            params![contact.0 as i64, MessageStatus::Queued.code()],
+            |r| r.get::<_, u32>(0),
+        )?)
+    }
+
+    /// Contacts that have queued messages or waiting file offers.
+    pub fn contacts_with_queue(&self) -> Result<Vec<ContactId>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id FROM messages WHERE outgoing = 1 AND status = ?1
+             UNION
+             SELECT peer_id FROM outbox_files WHERE status = ?2
+             ORDER BY 1",
+        )?;
+        let rows = stmt.query_map(
+            params![MessageStatus::Queued.code(), OutboxStatus::Waiting.code()],
+            |r| r.get::<_, i64>(0),
+        )?;
+        rows.map(|r| Ok(ContactId(r? as u64))).collect()
+    }
+
+    /// The queued messages for `contact`, in the order they were written.
+    pub fn queued_messages(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
+        Ok(self
+            .conversation(contact)?
+            .into_iter()
+            .filter(|m| m.direction == Direction::Outgoing && m.status == MessageStatus::Queued)
+            .collect())
+    }
+
+    /// Turn queued messages written before `cutoff` (ms) into failed ones.
+    /// Returns them, with their new status.
+    pub fn expire_queued(&self, cutoff: i64) -> Result<Vec<StoredMessage>, DbError> {
+        let ids = {
+            let mut stmt = self.conn.prepare(
+                "SELECT peer_id FROM messages
+                 WHERE outgoing = 1 AND status = ?1 AND created_at < ?2
+                 GROUP BY peer_id",
+            )?;
+            stmt.query_map(params![MessageStatus::Queued.code(), cutoff], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::new();
+        for peer in ids {
+            for mut m in self.queued_messages(ContactId(peer as u64))? {
+                if m.created_at < cutoff {
+                    m.status = MessageStatus::Failed;
+                    out.push(m);
+                }
+            }
+        }
+        self.conn.execute(
+            "UPDATE messages SET status = ?3
+             WHERE outgoing = 1 AND status = ?1 AND created_at < ?2",
+            params![
+                MessageStatus::Queued.code(),
+                cutoff,
+                MessageStatus::Failed.code()
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Delete one of our messages, but only while it is still queued.
+    /// Returns the contact it was for, or `None` if it was not queued (gone,
+    /// already being sent, or not ours).
+    pub fn delete_queued(&self, id: MessageId) -> Result<Option<ContactId>, DbError> {
+        let peer: Option<i64> = self
+            .conn
+            .query_row(
+                "DELETE FROM messages WHERE id = ?1 AND outgoing = 1 AND status = ?2
+                 RETURNING peer_id",
+                params![id.0.as_slice(), MessageStatus::Queued.code()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(peer.map(|p| ContactId(p as u64)))
+    }
+
+    /// Put a failed message back in the queue, written `now`, so it moves to
+    /// the end of the chat and gets a fresh week. Returns the updated message,
+    /// or `None` if it was not a failed message of ours.
+    pub fn requeue_failed(
+        &self,
+        id: MessageId,
+        now: i64,
+    ) -> Result<Option<StoredMessage>, DbError> {
+        let peer: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE messages SET status = ?3, created_at = ?4
+                 WHERE id = ?1 AND outgoing = 1 AND status = ?2
+                 RETURNING peer_id",
+                params![
+                    id.0.as_slice(),
+                    MessageStatus::Failed.code(),
+                    MessageStatus::Queued.code(),
+                    now
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(peer) = peer else { return Ok(None) };
+        Ok(self
+            .conversation(ContactId(peer as u64))?
+            .into_iter()
+            .find(|m| m.id == id))
+    }
+
+    /// Remember a file offer for an offline recipient.
+    pub fn insert_outbox_file(&self, f: &OutboxFile) -> Result<(), DbError> {
+        let sources = serde_json::to_string(&OutboxSources {
+            picked: f.picked.clone(),
+            files: f.files.clone(),
+        })
+        .map_err(|_| DbError::Corrupt("outbox_files"))?;
+        self.conn.execute(
+            "INSERT INTO outbox_files (id, peer_id, sources, created_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                f.id.as_slice(),
+                f.contact.0 as i64,
+                sources,
+                f.created_at,
+                f.status.code()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every file offer still in the outbox (waiting or failed), oldest first.
+    pub fn outbox_files(&self) -> Result<Vec<OutboxFile>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, peer_id, sources, created_at, status FROM outbox_files
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, peer, sources, created_at, status) = row?;
+            let bad = || DbError::Corrupt("outbox_files");
+            let s: OutboxSources = serde_json::from_str(&sources).map_err(|_| bad())?;
+            out.push(OutboxFile {
+                id: id.try_into().map_err(|_| bad())?,
+                contact: ContactId(peer as u64),
+                picked: s.picked,
+                files: s.files,
+                created_at,
+                status: OutboxStatus::from_code(status).ok_or_else(bad)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// How many file offers wait for `contact`.
+    pub fn waiting_files_count(&self, contact: ContactId) -> Result<u32, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM outbox_files WHERE peer_id = ?1 AND status = ?2",
+            params![contact.0 as i64, OutboxStatus::Waiting.code()],
+            |r| r.get::<_, u32>(0),
+        )?)
+    }
+
+    /// Change a file offer's status; returns whether it existed.
+    pub fn set_outbox_status(&self, id: [u8; 16], status: OutboxStatus) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE outbox_files SET status = ?2 WHERE id = ?1",
+            params![id.as_slice(), status.code()],
+        )? == 1)
+    }
+
+    /// Forget a file offer (sent, or cancelled by the user); returns whether
+    /// it existed.
+    pub fn delete_outbox_file(&self, id: [u8; 16]) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM outbox_files WHERE id = ?1", [id.as_slice()])?
+            == 1)
+    }
+
+    /// Mark waiting file offers created before `cutoff` (ms) as expired;
+    /// returns how many.
+    pub fn expire_outbox_files(&self, cutoff: i64) -> Result<usize, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE outbox_files SET status = ?3 WHERE status = ?1 AND created_at < ?2",
+            params![
+                OutboxStatus::Waiting.code(),
+                cutoff,
+                OutboxStatus::Expired.code()
+            ],
+        )?)
     }
 
     /// Mark every unread incoming message from `contact` as read and return
@@ -604,7 +897,7 @@ CREATE TABLE messages (
     outgoing    INTEGER NOT NULL,
     body        TEXT    NOT NULL,
     created_at  INTEGER NOT NULL,           -- ms since epoch
-    status      INTEGER NOT NULL            -- 0 sent, 1 delivered, 2 read, 3 failed
+    status      INTEGER NOT NULL            -- 0 sent, 1 delivered, 2 read, 3 failed, 4 queued
 ) WITHOUT ROWID;
 CREATE INDEX messages_by_peer ON messages (peer_id, created_at);
 CREATE INDEX messages_by_time ON messages (created_at);
@@ -629,6 +922,20 @@ CREATE TABLE settings (
 ) WITHOUT ROWID;
 
 PRAGMA user_version = 1;
+COMMIT;
+";
+
+/// Version 2: file offers waiting for an offline recipient.
+const SCHEMA_V2: &str = "
+BEGIN;
+CREATE TABLE outbox_files (
+    id          BLOB    PRIMARY KEY CHECK (length(id) = 16),
+    peer_id     INTEGER NOT NULL REFERENCES peers (id) ON DELETE CASCADE,
+    sources     TEXT    NOT NULL,           -- JSON: picked paths and every file with size, mtime
+    created_at  INTEGER NOT NULL,
+    status      INTEGER NOT NULL            -- 0 waiting, 1 source gone, 2 expired
+) WITHOUT ROWID;
+PRAGMA user_version = 2;
 COMMIT;
 ";
 
@@ -794,10 +1101,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_has_the_four_tables() {
+    fn schema_has_the_five_tables() {
         let t = TempDb::new("schema");
         let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
         let mut names: Vec<String> = db
             .conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -807,7 +1114,10 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         names.sort();
-        assert_eq!(names, ["messages", "peers", "settings", "transfers"]);
+        assert_eq!(
+            names,
+            ["messages", "outbox_files", "peers", "settings", "transfers"]
+        );
     }
 
     #[test]
@@ -1036,6 +1346,154 @@ mod tests {
             .execute("DELETE FROM peers WHERE id = 1", [])
             .unwrap();
         assert!(db.conversation(ContactId(1)).unwrap().is_empty());
+    }
+
+    fn queued(n: u8, contact: ContactId, created_at: i64) -> StoredMessage {
+        StoredMessage {
+            direction: Direction::Outgoing,
+            status: MessageStatus::Queued,
+            ..msg(n, contact, created_at, &format!("queued {n}"))
+        }
+    }
+
+    #[test]
+    fn a_queued_message_moves_to_delivered_on_its_ack_and_never_back() {
+        let t = TempDb::new("queued-ack");
+        let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
+        db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+        let m = queued(1, ContactId(1), 1);
+        db.insert_message(&m).unwrap();
+
+        assert!(
+            db.apply_receipt(m.id, ContactId(1), MessageStatus::Delivered)
+                .unwrap()
+        );
+        assert!(
+            db.apply_receipt(m.id, ContactId(1), MessageStatus::Read)
+                .unwrap()
+        );
+        // A late, repeated ack does not move it back.
+        assert!(
+            !db.apply_receipt(m.id, ContactId(1), MessageStatus::Delivered)
+                .unwrap()
+        );
+        assert_eq!(
+            db.conversation(ContactId(1)).unwrap()[0].status,
+            MessageStatus::Read
+        );
+    }
+
+    #[test]
+    fn queue_queries_count_order_expire_cancel_and_requeue() {
+        let t = TempDb::new("queue");
+        let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
+        db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+        db.save_contact(&contact(2, TrustState::Verified)).unwrap();
+        let (a, b) = (ContactId(1), ContactId(2));
+        db.insert_message(&queued(3, a, 300)).unwrap();
+        db.insert_message(&queued(1, a, 100)).unwrap();
+        db.insert_message(&queued(2, a, 200)).unwrap();
+        db.insert_message(&queued(9, b, 50)).unwrap();
+        db.insert_message(&msg(7, a, 150, "incoming")).unwrap();
+
+        assert_eq!(db.queued_count(a).unwrap(), 3);
+        assert_eq!(db.contacts_with_queue().unwrap(), [a, b]);
+        let order: Vec<_> = db
+            .queued_messages(a)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.0[0])
+            .collect();
+        assert_eq!(order, [1, 2, 3]);
+
+        // Written before 150: only b's and a's first.
+        let expired = db.expire_queued(150).unwrap();
+        let mut ids: Vec<_> = expired.iter().map(|m| m.id.0[0]).collect();
+        ids.sort();
+        assert_eq!(ids, [1, 9]);
+        assert!(expired.iter().all(|m| m.status == MessageStatus::Failed));
+        assert_eq!(db.queued_count(a).unwrap(), 2);
+
+        // Cancel works only while queued.
+        assert_eq!(db.delete_queued(MessageId([2; 16])).unwrap(), Some(a));
+        assert_eq!(db.delete_queued(MessageId([1; 16])).unwrap(), None); // failed
+        assert_eq!(db.delete_queued(MessageId([7; 16])).unwrap(), None); // incoming
+        assert_eq!(db.queued_count(a).unwrap(), 1);
+
+        // Retry puts a failed one back, written now, at the end of the chat.
+        let back = db
+            .requeue_failed(MessageId([1; 16]), 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (back.status, back.created_at),
+            (MessageStatus::Queued, 1_000)
+        );
+        assert!(
+            db.requeue_failed(MessageId([3; 16]), 1_000)
+                .unwrap()
+                .is_none()
+        );
+        let last = db.conversation(a).unwrap().pop().unwrap();
+        assert_eq!(last.id, MessageId([1; 16]));
+    }
+
+    #[test]
+    fn outbox_files_round_trip_and_expire() {
+        let t = TempDb::new("outbox");
+        let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
+        db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+        let f = OutboxFile {
+            id: [5; 16],
+            contact: ContactId(1),
+            picked: vec!["C:/รูป".into()],
+            files: vec![OutboxSource {
+                path: "C:/รูป/a.png".into(),
+                size: 3,
+                mtime_ms: 9,
+            }],
+            created_at: 100,
+            status: OutboxStatus::Waiting,
+        };
+        db.insert_outbox_file(&f).unwrap();
+        assert_eq!(db.outbox_files().unwrap(), std::slice::from_ref(&f));
+        assert_eq!(db.waiting_files_count(ContactId(1)).unwrap(), 1);
+        assert_eq!(db.contacts_with_queue().unwrap(), [ContactId(1)]);
+
+        assert_eq!(db.expire_outbox_files(50).unwrap(), 0);
+        assert_eq!(db.expire_outbox_files(200).unwrap(), 1);
+        assert_eq!(db.outbox_files().unwrap()[0].status, OutboxStatus::Expired);
+        assert_eq!(db.waiting_files_count(ContactId(1)).unwrap(), 0);
+
+        assert!(
+            db.set_outbox_status(f.id, OutboxStatus::SourceGone)
+                .unwrap()
+        );
+        assert!(db.delete_outbox_file(f.id).unwrap());
+        assert!(!db.delete_outbox_file(f.id).unwrap());
+        assert!(db.outbox_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_version_1_database_upgrades_to_2_and_keeps_its_history() {
+        let t = TempDb::new("upgrade");
+        let key = [3; KEY_LEN];
+        {
+            // Build a version 1 file by hand, as 0.1.0 left it.
+            std::fs::create_dir_all(t.path().parent().unwrap()).unwrap();
+            let conn = Connection::open(t.path()).unwrap();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+                .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            let db = Database { conn };
+            db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+            db.insert_message(&msg(1, ContactId(1), 10, "เก่า")).unwrap();
+        }
+        let db = Database::open_with_key(&t.path(), &key).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.conversation(ContactId(1)).unwrap()[0].body, "เก่า");
+        assert!(db.outbox_files().unwrap().is_empty());
     }
 
     #[test]

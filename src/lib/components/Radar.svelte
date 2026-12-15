@@ -36,12 +36,13 @@
       class:drop={c.id === dropTarget}
       data-drop-contact={c.id}
       style="left:{p.x}%;top:{p.y}%"
-      aria-label="แชทกับ {c.name} · {STATE[c.state].short}{c.unread ? ` · ยังไม่อ่าน ${c.unread}` : ''}"
+      aria-label="แชทกับ {c.name} · {STATE[c.state].short}{c.unread ? ` · ยังไม่อ่าน ${c.unread}` : ''}{c.pending ? ` · รอส่ง ${c.pending}` : ''}"
       aria-pressed={c.id === selected}
       onclick={() => pick(c.id)}
     >
       <Avatar name={c.name} avatar={c.avatar} kp={c.keyprint} state={c.state} size={38} />
       {#if c.unread}<span class="badge" aria-hidden="true">{c.unread}</span>{/if}
+      {#if c.pending}<span class="waiting" aria-hidden="true">{c.pending}</span>{/if}
       {#if c.id === dropTarget}<span class="tip">ปล่อยเพื่อส่งให้ {c.name}</span>{/if}
     </button>
   {/each}
@@ -93,6 +94,21 @@
   .dot.drop {
     border-color: var(--accent);
     box-shadow: 0 0 0 8px rgba(61, 214, 181, 0.18);
+  }
+  .waiting {
+    position: absolute;
+    bottom: -6px;
+    right: -8px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 99px;
+    background: var(--warn);
+    color: #1a1305;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+    text-align: center;
   }
   .badge {
     position: absolute;

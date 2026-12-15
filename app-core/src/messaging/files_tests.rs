@@ -405,3 +405,108 @@ fn a_one_gigabyte_file_arrives_intact() {
 }
 
 use std::fs::File;
+
+// ----- file offers for offline contacts (offline-delivery) -------------------
+
+fn offline(a: &Node, b: &Node) {
+    a.dir.remove(&b.key);
+    a.m.presence_changed(&b.key);
+}
+
+fn back(a: &Node, b: &Node) {
+    a.dir.set(b.key, b.addr(), "Somying");
+    a.m.presence_changed(&b.key);
+}
+
+#[test]
+fn a_folder_for_an_offline_contact_waits_then_is_offered() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    offline(&a, &b);
+    a.file("งาน/a.txt", b"one");
+    a.file("งาน/ย่อย/b.txt", b"two");
+    let folder = a.tmp.join("out").join("งาน");
+
+    let id = a.m.send_files(b_at_a, &[folder]).unwrap();
+    let outbox = a.m.outbox();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].id, id.0);
+    assert_eq!(outbox[0].files.len(), 2);
+    assert_eq!(outbox[0].status, crate::db::OutboxStatus::Waiting);
+    assert_eq!(a.m.pending(b_at_a), 1);
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::TransferOffered(_)))
+            .is_none()
+    );
+
+    back(&a, &b);
+    let offer = b.offered();
+    assert_eq!(offer.contact, a_at_b);
+    assert_eq!((offer.name.as_str(), offer.files), ("งาน", 2));
+    // Gone from the outbox once offered; the receiver still has to accept.
+    let end = Instant::now() + SEC * 3;
+    while !a.m.outbox().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(a.m.outbox().is_empty());
+    assert_eq!(offer.status, TransferStatus::Offered);
+}
+
+#[test]
+fn a_source_removed_while_waiting_is_not_offered() {
+    let (a, b, b_at_a, _) = pair();
+    offline(&a, &b);
+    let f = a.file("ร่าง.txt", b"draft");
+    a.m.send_files(b_at_a, std::slice::from_ref(&f)).unwrap();
+    std::fs::remove_file(&f).unwrap();
+
+    back(&a, &b);
+    assert!(
+        a.wait(
+            SEC * 3,
+            |e| matches!(e, UiEvent::OutboxChanged(c) if *c == b_at_a)
+        )
+        .is_some()
+    );
+    let end = Instant::now() + SEC * 3;
+    while a.m.outbox()[0].status == crate::db::OutboxStatus::Waiting && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(a.m.outbox()[0].status, crate::db::OutboxStatus::SourceGone);
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::TransferOffered(_)))
+            .is_none()
+    );
+    assert_eq!(a.m.pending(b_at_a), 0);
+}
+
+#[test]
+fn a_waiting_file_expires_and_a_cancelled_one_is_never_offered() {
+    let (a, b, b_at_a, _) = pair();
+    offline(&a, &b);
+    let old = crate::db::OutboxFile {
+        id: [8; 16],
+        contact: b_at_a,
+        picked: vec!["nowhere".into()],
+        files: vec![],
+        created_at: now_ms() - 8 * 86_400_000,
+        status: crate::db::OutboxStatus::Waiting,
+    };
+    lock(&a.m.inner.db).insert_outbox_file(&old).unwrap();
+    a.m.inner.pump_once();
+    assert_eq!(a.m.outbox()[0].status, crate::db::OutboxStatus::Expired);
+
+    let f = a.file("ไม่ส่งแล้ว.txt", b"x");
+    let id = a.m.send_files(b_at_a, &[f]).unwrap();
+    a.m.cancel_outbox_file(id.0).unwrap();
+    assert!(matches!(
+        a.m.cancel_outbox_file(id.0),
+        Err(SendError::NoSuchTransfer)
+    ));
+    assert_eq!(a.m.outbox().len(), 1, "only the expired one is left");
+
+    back(&a, &b);
+    assert!(
+        b.wait(SEC, |e| matches!(e, UiEvent::TransferOffered(_)))
+            .is_none()
+    );
+}

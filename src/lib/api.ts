@@ -28,6 +28,8 @@ export interface Contact {
   old_fingerprint: string | null;
   host: string | null;
   unread: number;
+  /** Messages and file offers waiting to be sent to this person. */
+  pending: number;
   last_at: number;
   composer: "enabled" | "offline" | "key_changed";
 }
@@ -38,7 +40,7 @@ export interface Message {
   outgoing: boolean;
   body: string;
   created_at: number;
-  status: "sent" | "delivered" | "read" | "failed";
+  status: "queued" | "sent" | "delivered" | "read" | "failed";
   /** UI only: a burn-after-read secret (body is never filled). */
   secret?: boolean;
 }
@@ -61,9 +63,22 @@ export interface Transfer {
   files: number;
   total: number;
   done: number;
-  status: "offered" | "active" | "paused" | "done" | "rejected" | "failed" | "cancelled";
-  reason: string | null;
+  status:
+    | "offered"
+    | "active"
+    | "paused"
+    | "done"
+    | "rejected"
+    | "failed"
+    | "cancelled"
+    // Outbox only: waiting for an offline person, or given up.
+    | "queued"
+    | "source_gone"
+    | "expired";
+  reason?: string | null;
   rate?: number;
+  /** A file offer still in the outbox (not yet sent to the person). */
+  outbox?: boolean;
 }
 
 export interface Settings {

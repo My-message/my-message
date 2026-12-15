@@ -6,7 +6,9 @@
 //! to send. The UI hears about everything through [`UiEvent`]s.
 //!
 //! Rules it enforces:
-//! * nothing is sent to an offline peer (spec: no queueing in this change);
+//! * chat messages always go through the outgoing queue: they are stored as
+//!   `Queued`, and one pump thread sends them in the order written whenever
+//!   the contact is reachable (see `offline-delivery`);
 //! * nothing is sent to a `KeyChanged` contact, nor over a channel whose
 //!   handshake proved any key other than the contact's;
 //! * messages are only accepted from a key that is exactly a contact's key;
@@ -27,7 +29,9 @@ pub use wire::{MAX_BODY_BYTES, Wire, new_message_id};
 use crate::channel::{
     Capabilities, Channel, ChannelError, ChannelReader, ChannelWriter, HANDSHAKE_TIMEOUT, PeerInfo,
 };
-use crate::db::{Database, DbError, Direction, MessageId, MessageStatus, StoredMessage, now_ms};
+use crate::db::{
+    Database, DbError, Direction, MessageId, MessageStatus, QUEUE_EXPIRY_MS, StoredMessage, now_ms,
+};
 use crate::discovery::{Discovery, may_connect};
 use crate::identity::{Identity, PublicId};
 use crate::profile::avatar::Avatar;
@@ -49,6 +53,13 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const POLL: Duration = Duration::from_millis(50);
+
+/// The queue pump also wakes this often by itself, as a safety net for
+/// retries that no presence change triggers.
+const PUMP_EVERY: Duration = Duration::from_secs(30);
+
+/// Most messages that may wait for one contact.
+pub const MAX_QUEUED: u32 = 200;
 
 /// Where peers are right now. Discovery is the real one; tests and manually
 /// added peers use [`MapDirectory`].
@@ -123,7 +134,8 @@ pub enum PhotoChange<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Composer {
     Enabled,
-    /// "ออฟไลน์อยู่ ส่งได้เมื่ออีกฝ่ายกลับมา"
+    /// Still usable: "ออฟไลน์อยู่ ข้อความจะถูกส่งเมื่ออีกฝ่ายกลับมา". Messages
+    /// wait in the queue; secrets cannot be sent.
     Offline,
     /// Red bar: the contact's key changed; the user must decide first.
     KeyChanged,
@@ -177,6 +189,9 @@ pub enum UiEvent {
     /// Someone wants to send files; waiting for "รับไฟล์" or "ปฏิเสธ".
     /// Nothing has been written to disk.
     TransferOffered(TransferInfo),
+    /// A file offer waiting for `contact` was added, sent on, failed or
+    /// cancelled; reload the outbox and the waiting counts.
+    OutboxChanged(ContactId),
     /// A transfer changed status (accepted, paused, done, failed, ...).
     Transfer {
         id: TransferId,
@@ -228,6 +243,10 @@ pub enum SendError {
     Transfer(String),
     #[error("message too long")]
     TooLong,
+    #[error("too many messages are already waiting for this contact")]
+    QueueFull,
+    #[error("the message is no longer waiting to be sent")]
+    NotQueued,
     #[error(transparent)]
     Channel(#[from] ChannelError),
     #[error(transparent)]
@@ -280,6 +299,8 @@ struct Inner {
     fetcher: Mutex<AvatarFetcher>,
     transfers: Mutex<HashMap<TransferId, files::Transfer>>,
     auto_accept: Mutex<Option<PathBuf>>,
+    /// Wakes the queue pump.
+    wake: Mutex<Sender<()>>,
     #[cfg(test)]
     hook: Mutex<Option<files::Hook>>,
 }
@@ -324,6 +345,7 @@ impl Messenger {
         listener.set_nonblocking(true).map_err(ChannelError::Io)?;
         let port = listener.local_addr().map_err(ChannelError::Io)?.port();
         let (tx, rx) = channel();
+        let (wake_tx, wake_rx) = channel();
         let inner = Arc::new(Inner {
             me,
             db: Mutex::new(db),
@@ -341,14 +363,17 @@ impl Messenger {
             fetcher: Mutex::new(AvatarFetcher::default()),
             transfers: Mutex::new(HashMap::new()),
             auto_accept: Mutex::new(None),
+            wake: Mutex::new(wake_tx),
             #[cfg(test)]
             hook: Mutex::new(None),
         });
         let a = inner.clone();
         let t = inner.clone();
+        let q = inner.clone();
         let threads = vec![
             std::thread::spawn(move || accept_loop(&a, &listener)),
             std::thread::spawn(move || secret_loop(&t)),
+            std::thread::spawn(move || pump_loop(&q, &wake_rx)),
         ];
         Ok((
             Self {
@@ -396,6 +421,8 @@ impl Messenger {
         if let Some(id) = id {
             if self.inner.dir.address(key).is_none() {
                 self.inner.drop_session(key);
+            } else {
+                self.inner.wake();
             }
             self.inner.emit(UiEvent::Composer {
                 contact: id,
@@ -576,13 +603,18 @@ impl Messenger {
         lock(&self.inner.db).conversation(id)
     }
 
-    /// Send a chat message. Refused while the contact is offline or its key
-    /// changed. Once stored, a delivery failure leaves it marked `Failed`.
+    /// Send a chat message. It is stored as `Queued` and handed to the
+    /// queue pump, which sends it now if the contact is reachable, or when it
+    /// comes back (and, if its key changed, once the user accepts the new
+    /// key). Refused only for an unknown contact, a too long body, or a full
+    /// queue.
     pub fn send_text(&self, to: ContactId, body: &str) -> Result<StoredMessage, SendError> {
         if body.len() > MAX_BODY_BYTES {
             return Err(SendError::TooLong);
         }
-        let c = self.inner.sendable(to)?;
+        if lock(&self.inner.book).get(to).is_none() {
+            return Err(SendError::UnknownContact);
+        }
         let now = now_ms();
         let msg = StoredMessage {
             id: new_message_id(now),
@@ -590,28 +622,48 @@ impl Messenger {
             direction: Direction::Outgoing,
             body: body.to_owned(),
             created_at: now,
-            status: MessageStatus::Sent,
+            status: MessageStatus::Queued,
         };
-        lock(&self.inner.db).insert_message(&msg)?;
-        let wire = Wire::Msg {
-            id: msg.id.0,
-            created_at: now,
-            body: msg.body.clone(),
-        };
-        match self.inner.deliver(&c, &wire, None) {
-            Ok(()) => Ok(msg),
-            Err(e) => {
-                let db = lock(&self.inner.db);
-                db.set_message_status(msg.id, MessageStatus::Failed)?;
-                drop(db);
-                self.inner.emit(UiEvent::Status {
-                    contact: to,
-                    id: msg.id,
-                    status: MessageStatus::Failed,
-                });
-                Err(e)
+        {
+            let db = lock(&self.inner.db);
+            if db.queued_count(to)? >= MAX_QUEUED {
+                return Err(SendError::QueueFull);
             }
+            db.insert_message(&msg)?;
         }
+        self.inner.wake();
+        Ok(msg)
+    }
+
+    /// Cancel a message that is still waiting. Fails with `NotQueued` once
+    /// the pump has started sending it (or it is gone).
+    pub fn cancel_message(&self, id: MessageId) -> Result<ContactId, SendError> {
+        lock(&self.inner.db)
+            .delete_queued(id)?
+            .ok_or(SendError::NotQueued)
+    }
+
+    /// Put a failed message back in the queue, at the end of the chat.
+    pub fn retry_message(&self, id: MessageId) -> Result<StoredMessage, SendError> {
+        let m = lock(&self.inner.db)
+            .requeue_failed(id, now_ms())?
+            .ok_or(SendError::NotQueued)?;
+        self.inner.wake();
+        Ok(m)
+    }
+
+    /// Messages and file offers waiting for `id`.
+    pub fn pending(&self, id: ContactId) -> u32 {
+        let db = lock(&self.inner.db);
+        db.queued_count(id).unwrap_or(0) + db.waiting_files_count(id).unwrap_or(0)
+    }
+
+    /// Messages and file offers waiting for anyone.
+    pub fn pending_total(&self) -> u32 {
+        let ids = lock(&self.inner.db)
+            .contacts_with_queue()
+            .unwrap_or_default();
+        ids.into_iter().map(|id| self.pending(id)).sum()
     }
 
     /// The user opened the chat: mark incoming messages read and tell the
@@ -741,6 +793,85 @@ impl Drop for Messenger {
 impl Inner {
     fn emit(&self, e: UiEvent) {
         let _ = lock(&self.events).send(e);
+    }
+
+    fn wake(&self) {
+        let _ = lock(&self.wake).send(());
+    }
+
+    fn status(&self, m: &StoredMessage, status: MessageStatus) {
+        self.emit(UiEvent::Status {
+            contact: m.contact,
+            id: m.id,
+            status,
+        });
+    }
+
+    /// One pass of the queue pump: expire what waited too long, then send
+    /// what waits for every reachable contact.
+    fn pump_once(self: &Arc<Self>) {
+        let cutoff = now_ms() - QUEUE_EXPIRY_MS;
+        let expired = lock(&self.db).expire_queued(cutoff).unwrap_or_default();
+        for m in &expired {
+            self.status(m, MessageStatus::Failed);
+        }
+        let expired_files = lock(&self.db).outbox_files().unwrap_or_default();
+        if lock(&self.db).expire_outbox_files(cutoff).unwrap_or(0) > 0 {
+            for f in expired_files {
+                if f.status == crate::db::OutboxStatus::Waiting && f.created_at < cutoff {
+                    self.emit(UiEvent::OutboxChanged(f.contact));
+                }
+            }
+        }
+        let ids = lock(&self.db).contacts_with_queue().unwrap_or_default();
+        for id in ids {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            self.flush(id);
+        }
+    }
+
+    /// Send `id`'s queued messages in order, stopping at the first failure so
+    /// a later message never overtakes an earlier one.
+    fn flush(self: &Arc<Self>, id: ContactId) {
+        let Some(c) = lock(&self.book).get(id).cloned() else {
+            return;
+        };
+        if !c.can_send() || self.dir.address(&c.key).is_none() {
+            return;
+        }
+        let queue = lock(&self.db).queued_messages(id).unwrap_or_default();
+        for m in queue {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // Cancelled meanwhile: skip it.
+            let claimed = lock(&self.db)
+                .move_status(m.id, MessageStatus::Queued, MessageStatus::Sent)
+                .unwrap_or(false);
+            if !claimed {
+                continue;
+            }
+            self.status(&m, MessageStatus::Sent);
+            let wire = Wire::Msg {
+                id: m.id.0,
+                created_at: m.created_at,
+                body: m.body.clone(),
+            };
+            if self.deliver(&c, &wire, None).is_err() {
+                // Back in the queue, unless an ack got here first.
+                let back = lock(&self.db)
+                    .move_status(m.id, MessageStatus::Sent, MessageStatus::Queued)
+                    .unwrap_or(false);
+                if back {
+                    self.status(&m, MessageStatus::Queued);
+                }
+                return;
+            }
+        }
+        // Files after the messages: those often say what the file is.
+        self.flush_files(&c);
     }
 
     fn save(&self, id: ContactId) {
@@ -1151,6 +1282,22 @@ impl Inner {
             return;
         }
         self.register_with(ch, Wire::decode(&first).ok());
+    }
+}
+
+/// Runs the queue pump when woken, and every [`PUMP_EVERY`] regardless.
+fn pump_loop(inner: &Arc<Inner>, wake: &Receiver<()>) {
+    let mut last = Instant::now();
+    inner.pump_once();
+    while !inner.stop.load(Ordering::SeqCst) {
+        match wake.recv_timeout(POLL * 4) {
+            Ok(()) => while wake.try_recv().is_ok() {},
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if last.elapsed() >= PUMP_EVERY => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        last = Instant::now();
+        inner.pump_once();
     }
 }
 

@@ -156,39 +156,41 @@ impl Progress {
 impl Messenger {
     /// Offer files and folders to `to`. Each file is hashed first, so this
     /// takes a while for big files: call it off the UI thread.
+    ///
+    /// If `to` is not reachable now (offline, key changed, or earlier file
+    /// offers still wait), the choice is remembered instead and offered when
+    /// it comes back; the returned id is then the outbox entry's.
     pub fn send_files(&self, to: ContactId, sources: &[PathBuf]) -> Result<TransferId, SendError> {
-        let c = self.inner.sendable(to)?;
-        let (entries, files) = manifest::build(sources)?;
-        let id = TransferId::random();
-        let t = Transfer {
-            contact: to,
-            key: c.key,
-            outgoing: true,
-            total: total_size(&entries),
-            entries: entries.clone(),
-            status: TransferStatus::Offered,
-            created_at: now_ms(),
-            done: 0,
-            last_activity: Instant::now(),
-            conn: None,
-            sources: files,
-            pumping: false,
-            incoming: None,
-            receiving: false,
-            local_path: None,
-        };
-        lock(&self.inner.transfers).insert(id, t);
-        let offer = Wire::FileOffer { id: id.0, entries };
-        if let Err(e) = self
-            .inner
-            .deliver(&c, &offer, Some(Capabilities::FILE_TRANSFER))
-        {
-            lock(&self.inner.transfers).remove(&id);
-            return Err(e);
+        let c = lock(&self.inner.book)
+            .get(to)
+            .cloned()
+            .ok_or(SendError::UnknownContact)?;
+        let waiting = lock(&self.inner.db).waiting_files_count(to)? > 0;
+        if !waiting && self.inner.sendable(to).is_ok() {
+            match self.inner.offer_now(&c, sources) {
+                Err(SendError::Offline | SendError::Channel(_)) => {}
+                r => return r,
+            }
         }
-        self.inner.persist(id);
-        self.inner.status_changed(id);
-        Ok(id)
+        self.inner.queue_files(to, sources)
+    }
+
+    /// File offers waiting in the outbox (waiting or failed), oldest first.
+    pub fn outbox(&self) -> Vec<crate::db::OutboxFile> {
+        lock(&self.inner.db).outbox_files().unwrap_or_default()
+    }
+
+    /// Forget a file offer in the outbox, whatever its state.
+    pub fn cancel_outbox_file(&self, id: [u8; 16]) -> Result<(), SendError> {
+        let contact = lock(&self.inner.db)
+            .outbox_files()?
+            .into_iter()
+            .find(|f| f.id == id)
+            .map(|f| f.contact)
+            .ok_or(SendError::NoSuchTransfer)?;
+        lock(&self.inner.db).delete_outbox_file(id)?;
+        self.inner.emit(UiEvent::OutboxChanged(contact));
+        Ok(())
     }
 
     /// Accept an offer: files will be saved under `dest`. Names already
@@ -268,6 +270,105 @@ impl Messenger {
 }
 
 impl Inner {
+    /// Build the manifest (hashing every file) and send the offer now.
+    pub(super) fn offer_now(
+        self: &Arc<Self>,
+        c: &Contact,
+        sources: &[PathBuf],
+    ) -> Result<TransferId, SendError> {
+        let (entries, files) = manifest::build(sources)?;
+        let id = TransferId::random();
+        let t = Transfer {
+            contact: c.id,
+            key: c.key,
+            outgoing: true,
+            total: total_size(&entries),
+            entries: entries.clone(),
+            status: TransferStatus::Offered,
+            created_at: now_ms(),
+            done: 0,
+            last_activity: Instant::now(),
+            conn: None,
+            sources: files,
+            pumping: false,
+            incoming: None,
+            receiving: false,
+            local_path: None,
+        };
+        lock(&self.transfers).insert(id, t);
+        let offer = Wire::FileOffer { id: id.0, entries };
+        if let Err(e) = self.deliver(c, &offer, Some(Capabilities::FILE_TRANSFER)) {
+            lock(&self.transfers).remove(&id);
+            return Err(e);
+        }
+        self.persist(id);
+        self.status_changed(id);
+        Ok(id)
+    }
+
+    /// Remember a file offer for later: what was picked, and every file in
+    /// it with its size and modification time (no hashing yet).
+    pub(super) fn queue_files(
+        &self,
+        to: ContactId,
+        sources: &[PathBuf],
+    ) -> Result<TransferId, SendError> {
+        let mut files = Vec::new();
+        for s in sources {
+            list_files(s, &mut files)?;
+        }
+        let id = TransferId::random();
+        lock(&self.db).insert_outbox_file(&crate::db::OutboxFile {
+            id: id.0,
+            contact: to,
+            picked: sources
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            files,
+            created_at: now_ms(),
+            status: crate::db::OutboxStatus::Waiting,
+        })?;
+        self.emit(UiEvent::OutboxChanged(to));
+        self.wake();
+        Ok(id)
+    }
+
+    /// Offer `c`'s waiting files in order. A file that changed or vanished
+    /// fails that entry only; a delivery failure stops until the next pass.
+    pub(super) fn flush_files(self: &Arc<Self>, c: &Contact) {
+        use crate::db::OutboxStatus;
+        let waiting: Vec<_> = lock(&self.db)
+            .outbox_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.contact == c.id && f.status == OutboxStatus::Waiting)
+            .collect();
+        for f in waiting {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if !f.files.iter().all(unchanged) {
+                let _ = lock(&self.db).set_outbox_status(f.id, OutboxStatus::SourceGone);
+                self.emit(UiEvent::OutboxChanged(c.id));
+                continue;
+            }
+            let picked: Vec<PathBuf> = f.picked.iter().map(PathBuf::from).collect();
+            match self.offer_now(c, &picked) {
+                Ok(_) => {
+                    let _ = lock(&self.db).delete_outbox_file(f.id);
+                    self.emit(UiEvent::OutboxChanged(c.id));
+                }
+                // Read error: the files changed under us after all.
+                Err(SendError::Transfer(_) | SendError::Io(_)) => {
+                    let _ = lock(&self.db).set_outbox_status(f.id, OutboxStatus::SourceGone);
+                    self.emit(UiEvent::OutboxChanged(c.id));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     fn status_changed(&self, id: TransferId) {
         let e = lock(&self.transfers).get(&id).map(|t| UiEvent::Transfer {
             id,
@@ -919,4 +1020,38 @@ impl From<IncomingError> for SendError {
     fn from(e: IncomingError) -> Self {
         Self::Transfer(e.to_string())
     }
+}
+
+fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Every regular file at or under `path`, with size and modification time.
+fn list_files(path: &Path, out: &mut Vec<crate::db::OutboxSource>) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut children: Vec<_> = std::fs::read_dir(path)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        children.sort();
+        for child in children {
+            list_files(&child, out)?;
+        }
+    } else if meta.is_file() {
+        out.push(crate::db::OutboxSource {
+            path: path.to_string_lossy().into_owned(),
+            size: meta.len(),
+            mtime_ms: mtime_ms(&meta),
+        });
+    }
+    Ok(())
+}
+
+/// The file is still there with the same size and modification time.
+fn unchanged(s: &crate::db::OutboxSource) -> bool {
+    std::fs::metadata(&s.path)
+        .is_ok_and(|m| m.is_file() && m.len() == s.size && mtime_ms(&m) == s.mtime_ms)
 }

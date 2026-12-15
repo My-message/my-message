@@ -29,6 +29,15 @@
     }
   }
 
+  async function cancelWaiting(id: string) {
+    error = "";
+    try {
+      await call("cancel_outbox_file", { id });
+    } catch (e) {
+      error = why(e);
+    }
+  }
+
   const REASON: Record<string, string> = {
     declined: "ถูกปฏิเสธ",
     busy: "อีกฝ่ายมีคำขอค้างเยอะ",
@@ -43,6 +52,12 @@
     const pct = t.total ? Math.floor((t.done / t.total) * 100) : 100;
     const dir = t.outgoing ? "ส่ง" : "รับ";
     switch (t.status) {
+      case "queued":
+        return { text: "รอส่ง · จะส่งเมื่ออีกฝ่ายออนไลน์", color: "#F5B84A", pct: 0 };
+      case "source_gone":
+        return { text: "ส่งไม่ได้ · ไฟล์ต้นทางหายหรือถูกแก้ไข", color: "#FF8A7D", pct: 0 };
+      case "expired":
+        return { text: "ส่งไม่สำเร็จ · รอเกิน 7 วัน", color: "#FF8A7D", pct: 0 };
       case "offered":
         return { text: t.outgoing ? "รออีกฝ่ายกดรับ" : "รอคุณกดรับ", color: "#F5B84A", pct };
       case "active":
@@ -113,11 +128,17 @@
           <div style="width:{l.pct}%;background:{l.color}"></div>
         </div>
         <div class="row mono small">
-          <span class="grow">{t.status === "done" ? size(t.total) : `${size(t.done)} / ${size(t.total)}`}</span>
+          <span class="grow">{t.status === "done" || t.outbox ? size(t.total) : `${size(t.done)} / ${size(t.total)}`}</span>
           {#if t.status === "active"}<span>{t.rate ? `${size(t.rate)}/s` : "…"}</span>{/if}
           <span style="color:{l.color}">{l.text}</span>
         </div>
-        {#if t.status === "active" || t.status === "paused" || (t.outgoing && t.status === "offered")}
+        {#if t.outbox}
+          <div class="row">
+            <button class="btn small" aria-label="{t.status === 'queued' ? 'ยกเลิก' : 'ลบ'} {t.name} ออกจากรายการรอส่ง" onclick={() => cancelWaiting(t.id)}
+              >{t.status === "queued" ? "ยกเลิก" : "ลบออก"}</button
+            >
+          </div>
+        {:else if t.status === "active" || t.status === "paused" || (t.outgoing && t.status === "offered")}
           <div class="row">
             {#if t.status === "active"}
               <button class="btn small" onclick={() => act(t.id, "pause")}>หยุดชั่วคราว</button>

@@ -14,6 +14,8 @@
     sendSecret,
     attach,
     verify,
+    cancel,
+    retry,
   }: {
     contact: Contact;
     messages: Message[];
@@ -24,6 +26,10 @@
     sendSecret: (text: string) => Promise<string | null>;
     attach: () => void;
     verify: () => void;
+    /** Cancel a message still waiting to be sent. */
+    cancel: (id: string) => void;
+    /** Put a failed message back in the queue. */
+    retry: (id: string) => void;
   } = $props();
 
   let draft = $state("");
@@ -38,7 +44,7 @@
     keyChanged
       ? "ส่งไม่ได้จนกว่าจะยืนยันกุญแจใหม่"
       : offline
-        ? "ออฟไลน์อยู่ ส่งได้เมื่ออีกฝ่ายกลับมา"
+        ? "ออฟไลน์อยู่ ข้อความจะถูกส่งเมื่ออีกฝ่ายกลับมา"
         : secretMode
           ? "ข้อความลับ อ่านแล้วลบ"
           : "พิมพ์ข้อความ หรือลากไฟล์มาวาง",
@@ -58,10 +64,15 @@
     secretMode = false;
   });
 
+  // Secrets are never queued: leave secret mode when the person goes offline.
+  $effect(() => {
+    if (offline) secretMode = false;
+  });
+
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     const text = draft.trim();
-    if (!text || keyChanged || offline) return;
+    if (!text || keyChanged || (offline && secretMode)) return;
     error = "";
     const r = await (secretMode ? sendSecret(text) : send(text));
     if (r) error = r;
@@ -72,7 +83,7 @@
     input?.focus();
   }
 
-  const statusText = { sent: "ส่งแล้ว", delivered: "ถึงแล้ว", read: "อ่านแล้ว", failed: "ส่งไม่สำเร็จ" };
+  const statusText = { queued: "รอส่ง", sent: "ส่งแล้ว", delivered: "ถึงแล้ว", read: "อ่านแล้ว", failed: "ส่งไม่สำเร็จ" };
 </script>
 
 <section class="chat" class:dropping data-drop-contact={contact.id} aria-label="ห้องแชทกับ {contact.name}">
@@ -115,9 +126,17 @@
             🔒 ข้อความลับ · {m.status === "read" ? "เปิดอ่านแล้ว ลบจากทั้งสองเครื่อง" : "รอเปิดอ่าน"}
           </div>
         {:else}
-          <div class="bubble">{m.body}</div>
-          <span class="meta">
+          <div class="bubble" class:waiting={m.status === "queued"}>{m.body}</div>
+          <span class="meta" class:bad={m.outgoing && m.status === "failed"}>
+            {#if m.outgoing && m.status === "queued"}
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+            {/if}
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
+            {#if m.outgoing && m.status === "queued"}
+              <button type="button" class="link" aria-label="ยกเลิกข้อความที่รอส่ง" onclick={() => cancel(m.id)}>ยกเลิก</button>
+            {:else if m.outgoing && m.status === "failed"}
+              <button type="button" class="link" aria-label="ส่งข้อความนี้ใหม่" onclick={() => retry(m.id)}>ส่งใหม่</button>
+            {/if}
           </span>
         {/if}
       </li>
@@ -131,7 +150,7 @@
   {/if}
 
   <form class="composer" onsubmit={submit}>
-    <button type="button" class="icon" aria-label="แนบไฟล์" onclick={attach} disabled={keyChanged || offline}>
+    <button type="button" class="icon" aria-label="แนบไฟล์" onclick={attach} disabled={keyChanged}>
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 11l-8.5 8.5a5 5 0 01-7-7L14 4a3.5 3.5 0 015 5l-8.5 8.5a2 2 0 01-3-3L15 7"></path></svg>
     </button>
     <label for="msg" class="sr">ข้อความ</label>
@@ -153,11 +172,12 @@
       aria-label="ข้อความลับ อ่านแล้วลบ"
       aria-pressed={secretMode}
       disabled={keyChanged || offline}
+      title={offline ? "ข้อความลับส่งได้เฉพาะตอนอีกฝ่ายออนไลน์" : undefined}
       onclick={() => (secretMode = !secretMode)}
     >
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 018 0v3"></path></svg>
     </button>
-    <button type="submit" class="btn primary send" disabled={keyChanged || offline || !draft.trim()}>ส่ง</button>
+    <button type="submit" class="btn primary send" disabled={keyChanged || !draft.trim()}>ส่ง</button>
   </form>
   {#if error}<p class="err pad" role="alert">{error}</p>{/if}
 </section>
@@ -259,6 +279,32 @@
   .me .bubble {
     background: var(--accent);
     color: var(--bg);
+  }
+  .me .bubble.waiting {
+    opacity: 0.6;
+  }
+  .meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .meta.bad {
+    color: var(--danger);
+  }
+  .link {
+    background: none;
+    border: 0;
+    padding: 0 2px;
+    margin-left: 4px;
+    font: inherit;
+    color: var(--accent);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 3px;
   }
   .bubble.secret,
   .me .bubble.secret {

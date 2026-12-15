@@ -56,6 +56,7 @@ const contacts: any[] = people.map(([name, department, state, presence, fp], i) 
   old_fingerprint: state === "key_changed" ? fp : null,
   host: presence === "offline" ? null : `192.168.1.${20 + i}`,
   unread: i === 0 ? 2 : 0,
+  pending: 0,
   last_at: now - i * 7 * min,
   composer: state === "key_changed" ? "key_changed" : presence === "offline" ? "offline" : "enabled",
 }));
@@ -79,6 +80,20 @@ const chats: Record<number, any[]> = {
   2: [msg(2, false, "สวัสดีครับ ลองแอปใหม่อยู่", 40), msg(2, true, "เห็นแล้วครับ ขึ้นในเรดาร์เลย", 39)],
   3: [msg(3, false, "ไฟล์แบนเนอร์อยู่ในโฟลเดอร์กลางนะ", 1500)],
   4: [msg(4, false, "ประชุมบ่ายสองย้ายไปห้อง 3 นะคะ", 300)],
+  6: [
+    msg(6, true, "ของที่ฝากไว้เมื่อวานส่งรึยังครับ", 60 * 24 * 8, "failed"),
+    msg(6, true, "พรุ่งนี้เช้าเข้าออฟฟิศไหมครับ", 20, "queued"),
+  ],
+};
+contacts[5].pending = 1;
+
+const pendingOf = (contact: number) =>
+  (chats[contact] ?? []).filter((m) => m.status === "queued").length +
+  transfers.filter((t) => t.outbox && t.contact === contact && t.status === "queued").length;
+const recount = (contact: number) => {
+  const c = contacts.find((c) => c.id === contact);
+  if (c) c.pending = pendingOf(contact);
+  emit("core", { kind: "contacts" });
 };
 
 const transfers: any[] = [
@@ -127,11 +142,44 @@ const handlers: Record<string, (a: any) => any> = {
   conversation: (a) => chats[a.contact] ?? [],
   send_text: (a) => {
     const c = contacts.find((c) => c.id === a.contact)!;
-    if (c.composer === "offline") throw "อีกฝ่ายออฟไลน์อยู่ ส่งได้เมื่อกลับมา";
-    const m = msg(a.contact, true, a.body, 0, "sent");
+    const m = msg(a.contact, true, a.body, 0, "queued");
     (chats[a.contact] ??= []).push(m);
-    setTimeout(() => emit("core", { kind: "status", contact: a.contact, id: m.id, status: "delivered" }), 400);
+    if (c.composer === "offline") {
+      setTimeout(() => recount(a.contact), 0);
+      return m;
+    }
+    const step = (status: string, ms: number) =>
+      setTimeout(() => {
+        m.status = status;
+        emit("core", { kind: "status", contact: a.contact, id: m.id, status });
+      }, ms);
+    step("sent", 50);
+    step("delivered", 400);
     return m;
+  },
+  cancel_message: (a) => {
+    for (const [k, list] of Object.entries(chats)) {
+      const i = list.findIndex((m) => m.id === a.id && m.status === "queued");
+      if (i >= 0) {
+        list.splice(i, 1);
+        recount(Number(k));
+        return;
+      }
+    }
+    throw "ข้อความนี้ไม่ได้รอส่งแล้ว";
+  },
+  retry_message: (a) => {
+    for (const [k, list] of Object.entries(chats)) {
+      const i = list.findIndex((m) => m.id === a.id && m.status === "failed");
+      if (i >= 0) {
+        const [m] = list.splice(i, 1);
+        Object.assign(m, { status: "queued", created_at: Date.now() });
+        list.push(m);
+        recount(Number(k));
+        return m;
+      }
+    }
+    throw "ข้อความนี้ไม่ได้รอส่งแล้ว";
   },
   mark_read: (a) => {
     const c = contacts.find((c) => c.id === a.contact);
@@ -156,9 +204,20 @@ const handlers: Record<string, (a: any) => any> = {
   send_files: (a) => {
     const id = Math.random().toString(16).slice(2).padEnd(32, "0");
     const name = a.paths[0].split(/[\\/]/).pop();
-    transfers.unshift({ id, contact: a.contact, outgoing: true, name, files: a.paths.length, total: 10_000_000, done: 0, status: "offered", reason: null });
-    setTimeout(() => emit("core", { kind: "transfers" }), 0);
+    const offline = contacts.find((c) => c.id === a.contact)?.composer === "offline";
+    transfers.unshift({ id, contact: a.contact, outgoing: true, name, files: a.paths.length, total: 10_000_000, done: 0, status: offline ? "queued" : "offered", reason: null, outbox: offline });
+    setTimeout(() => {
+      if (offline) recount(a.contact);
+      emit("core", offline ? { kind: "outbox", contact: a.contact } : { kind: "transfers" });
+    }, 0);
     return id;
+  },
+  cancel_outbox_file: (a) => {
+    const i = transfers.findIndex((t) => t.id === a.id && t.outbox);
+    if (i < 0) throw "ไม่พบไฟล์นี้";
+    const [t] = transfers.splice(i, 1);
+    recount(t.contact);
+    emit("core", { kind: "outbox", contact: t.contact });
   },
   transfers: () => transfers,
   transfer_action: (a) => {

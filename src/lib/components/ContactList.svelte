@@ -37,6 +37,12 @@
             ></span>{PRESENCE[c.presence]}
           </span>
         </span>
+        {#if c.pending}
+          <span class="pending" title="รอส่ง {c.pending} รายการ"
+            ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg
+            >{c.pending}<span class="sr"> รายการรอส่ง</span></span
+          >
+        {/if}
         {#if c.unread}
           <span class="unread">{c.unread}<span class="sr"> ข้อความยังไม่อ่าน</span></span>
         {/if}
@@ -111,6 +117,18 @@
   }
   .pres.away {
     background: var(--warn);
+  }
+  .pending {
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 99px;
+    border: 1px solid var(--warn);
+    color: var(--warn);
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
   .unread {
     min-width: 20px;

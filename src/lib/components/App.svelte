@@ -93,6 +93,11 @@
             secrets = Object.fromEntries(
               Object.entries(secrets).map(([k, l]) => [k, l.map((m) => (m.id === p.id ? { ...m, status: p.status } : m))]),
             );
+            if (p.status === "queued" || p.status === "sent" || p.status === "failed") reloadCountsSoon();
+            break;
+          case "outbox":
+            loadTransfers();
+            loadContacts();
             break;
           case "secret":
             secrets[p.contact] = [
@@ -197,7 +202,11 @@
     const c = contacts.find((c) => c.id === id);
     try {
       await call("send_files", { contact: id, paths });
-      say(`ส่งคำขอส่งไฟล์ให้ ${c?.name} แล้ว รออีกฝ่ายกดรับ`);
+      say(
+        c?.composer === "enabled"
+          ? `ส่งคำขอส่งไฟล์ให้ ${c?.name} แล้ว รออีกฝ่ายกดรับ`
+          : `${c?.name} ออฟไลน์อยู่ จะส่งคำขอส่งไฟล์ให้เมื่ออีกฝ่ายกลับมา`,
+      );
       loadTransfers();
     } catch (e) {
       say(why(e));
@@ -218,6 +227,35 @@
     } catch (e) {
       return why(e);
     }
+  }
+
+  async function cancelMessage(id: string) {
+    try {
+      await call("cancel_message", { id });
+      messages = messages.filter((m) => m.id !== id);
+      loadContacts();
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  async function retryMessage(id: string) {
+    try {
+      const m = await call<Message>("retry_message", { id });
+      // Back at the end of the chat, as a new message would be.
+      messages = [...messages.filter((x) => x.id !== id), m];
+      loadContacts();
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  // Waiting counts change with every queued message sent; reload once
+  // a burst of status events settles.
+  let countsTimer: ReturnType<typeof setTimeout> | undefined;
+  function reloadCountsSoon() {
+    clearTimeout(countsTimer);
+    countsTimer = setTimeout(loadContacts, 300);
   }
 
   async function sendSecret(text: string) {
@@ -304,6 +342,8 @@
         {sendSecret}
         {attach}
         verify={() => openVerify(current!.id)}
+        cancel={cancelMessage}
+        retry={retryMessage}
       />
     {:else}
       <div class="empty">
