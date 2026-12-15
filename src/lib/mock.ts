@@ -1,6 +1,8 @@
 // In-browser stand-in for the Rust shell, used only outside Tauri (design
 // review, keyboard and contrast checks). Never shipped behaviour.
 
+import { foldAscii, searchQuery } from "./util";
+
 type Listener = (p: any) => void;
 const listeners = new Map<string, Set<Listener>>();
 
@@ -87,6 +89,31 @@ const chats: Record<number, any[]> = {
 };
 contacts[5].pending = 1;
 
+// Older history with สมหญิง, so search has something to jump back to. Three
+// of these mention ลิงก์; the oldest has an order number.
+const older = [
+  "รับทราบครับ",
+  "พรุ่งนี้เข้าออฟฟิศกี่โมงคะ",
+  "ประมาณเก้าโมงครับ",
+  "ฝากเช็กตัวเลขในตารางหน่อยค่ะ",
+  "ได้ครับ เดี๋ยวดูให้",
+];
+chats[1].unshift(
+  ...Array.from({ length: 40 }, (_, i) => {
+    const body =
+      i === 0
+        ? "ใบสั่งซื้อ PO-2027-0412 อนุมัติแล้วนะคะ"
+        : i === 10
+        ? "ลิงก์แบบฟอร์มลา https://forms.test/leave"
+        : i === 20
+          ? "ลิงก์ห้องประชุมพรุ่งนี้ https://meet.test/abc"
+          : i === 30
+            ? "ส่งลิงก์ใหม่ให้แล้วนะคะ"
+            : older[i % older.length];
+    return msg(1, i % 2 === 1, body, 60 * 24 * 30 - i * 600);
+  }),
+);
+
 const pendingOf = (contact: number) =>
   (chats[contact] ?? []).filter((m) => m.status === "queued").length +
   transfers.filter((t) => t.outbox && t.contact === contact && t.status === "queued").length;
@@ -151,6 +178,28 @@ const handlers: Record<string, (a: any) => any> = {
   },
   contacts: () => contacts,
   conversation: (a) => chats[a.contact] ?? [],
+  // The same matching as the real search; the whole message is the snippet.
+  search_messages: (a) => {
+    const q = searchQuery(a.query ?? "");
+    if (!q) return [];
+    const n = foldAscii(q);
+    return Object.values(chats)
+      .flat()
+      .filter((m) => !m.secret && (a.contact == null || m.contact === a.contact))
+      .map((m) => ({ m, at: foldAscii(m.body).indexOf(n) }))
+      .filter((x) => x.at >= 0)
+      .sort((x, y) => y.m.created_at - x.m.created_at || (y.m.id > x.m.id ? 1 : -1))
+      .slice(0, a.contact == null ? 50 : 1000)
+      .map(({ m, at }) => ({
+        id: m.id,
+        contact: m.contact,
+        outgoing: m.outgoing,
+        created_at: m.created_at,
+        snippet: m.body,
+        match_start: at,
+        match_len: q.length,
+      }));
+  },
   send_text: (a) => {
     const c = contacts.find((c) => c.id === a.contact)!;
     const m = msg(a.contact, true, a.body, 0, "queued");

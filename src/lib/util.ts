@@ -118,3 +118,35 @@ export function transferLine(t: Transfer) {
       return { text: "ยกเลิกแล้ว", color: "#9AA4B2", pct };
   }
 }
+
+/**
+ * Lower-case ASCII letters only, as the database search does: Thai has no
+ * case, and lowering other scripts here would find text the search cannot.
+ * Keeps every index, so positions found in the result hold in `s`.
+ */
+export function foldAscii(s: string) {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** The query as the search uses it, or null when it is too short or long. */
+export function searchQuery(q: string) {
+  const t = q.trim();
+  const n = [...t].length;
+  return n >= 2 && n <= 200 ? t : null;
+}
+
+/** `text` cut into plain and matching parts, for drawing with <mark>. */
+export function markParts(text: string, needle: string) {
+  const parts: { text: string; hit: boolean }[] = [];
+  if (!needle) return [{ text, hit: false }];
+  const hay = foldAscii(text);
+  const n = foldAscii(needle);
+  let at = 0;
+  for (let i = hay.indexOf(n); i >= 0; i = hay.indexOf(n, i + n.length)) {
+    if (i > at) parts.push({ text: text.slice(at, i), hit: false });
+    parts.push({ text: text.slice(i, i + n.length), hit: true });
+    at = i + n.length;
+  }
+  if (at < text.length) parts.push({ text: text.slice(at), hit: false });
+  return parts;
+}

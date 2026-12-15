@@ -3,6 +3,7 @@
 
 mod core;
 mod pasted;
+mod search;
 
 use crate::core::{Core, keys, lock};
 use app_core::applock;
@@ -630,6 +631,43 @@ fn path_in(history: &[TransferRecord], id: &str) -> Res<PathBuf> {
         .clone()
         .map(PathBuf::from)
         .ok_or_else(|| "ไม่พบไฟล์".to_string())
+}
+
+/// Stored messages containing `query`, newest first: from everyone (at most
+/// 50) or from one person (at most 1,000). Each hit carries the part of the
+/// message around the match and where the match is in it, in UTF-16 units.
+#[tauri::command]
+async fn search_messages(app: AppHandle, query: String, contact: Option<u64>) -> Res<Vec<Value>> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let Some(q) = search::query(&query).map(str::to_owned) else {
+        return Ok(Vec::new());
+    };
+    let limit = if contact.is_some() { 1000 } else { 50 };
+    // A search reads the whole table: keep it off the main thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let hits = c
+            .messenger
+            .search(&q, contact.map(ContactId), limit)
+            .map_err(err)?;
+        Ok(hits
+            .iter()
+            .filter_map(|m| {
+                let s = search::snippet(&m.body, &q)?;
+                Some(json!({
+                    "id": m.id.to_ulid_string(),
+                    "contact": m.contact.0,
+                    "outgoing": m.direction == Direction::Outgoing,
+                    "created_at": m.created_at,
+                    "snippet": s.text,
+                    "match_start": s.start,
+                    "match_len": s.len,
+                }))
+            })
+            .collect())
+    })
+    .await
+    .map_err(err)?
 }
 
 /// A small picture of an image in the chat, or `null` when the file is gone.
@@ -1380,6 +1418,7 @@ pub fn run() {
             send_pasted_image,
             chat_files,
             image_thumb,
+            search_messages,
             open_file,
             cancel_message,
             retry_message,

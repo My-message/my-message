@@ -89,9 +89,28 @@
     modal = modal === "palette" ? "" : modal;
   }
 
+  // A message to bring into view once its chat has loaded (a search hit).
+  // A new object each time, so picking the same hit again jumps again.
+  let focus = $state<{ id: string } | null>(null);
+  let pendingFocus: { contact: number; id: string } | null = null;
+
+  function openMessage(contact: number, id: string) {
+    if (selected === contact) {
+      focus = { id };
+    } else {
+      pendingFocus = { contact, id };
+      pick(contact);
+    }
+  }
+
   $effect(() => {
     void selected;
-    loadMessages().then(markRead);
+    focus = null;
+    loadMessages().then(() => {
+      if (pendingFocus && pendingFocus.contact === selected) focus = { id: pendingFocus.id };
+      pendingFocus = null;
+      markRead();
+    });
     files = [];
     loadFiles();
   });
@@ -453,6 +472,8 @@
         {sendImage}
         {fileAction}
         {cancelFile}
+        {focus}
+        modalOpen={modal !== ""}
       />
     {:else}
       <div class="empty">
@@ -468,7 +489,7 @@
 
 {#if modal === "palette"}
   <Modal label="ค้นหาและคำสั่ง" close={() => (modal = "")} width="600px" top>
-    <Palette {contacts} {commands} {pick} close={() => (modal = "")} />
+    <Palette {contacts} {commands} {pick} {openMessage} close={() => (modal = "")} />
   </Modal>
 {:else if modal === "verify" && verifyId !== null}
   <Modal label="ยืนยันตัวตน" close={() => (modal = "")}>

@@ -34,6 +34,18 @@ export interface Contact {
   composer: "enabled" | "offline" | "key_changed";
 }
 
+/** One hit from `search_messages`: the part of the message around the match. */
+export interface SearchHit {
+  id: string;
+  contact: number;
+  outgoing: boolean;
+  created_at: number;
+  snippet: string;
+  /** Where the match is in `snippet`, in UTF-16 units (JavaScript indexes). */
+  match_start: number;
+  match_len: number;
+}
+
 export interface Message {
   id: string;
   contact: number;

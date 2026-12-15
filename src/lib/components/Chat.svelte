@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { call, type Contact, type Message, type Transfer } from "../api";
-  import { size, STATE, time, transferLine } from "../util";
+  import { call, type Contact, type Message, type SearchHit, type Transfer } from "../api";
+  import { markParts, searchQuery, size, STATE, time, transferLine } from "../util";
   import Avatar from "./Avatar.svelte";
   import SecretCard from "./SecretCard.svelte";
 
@@ -20,6 +20,8 @@
     sendImage,
     fileAction,
     cancelFile,
+    focus = null,
+    modalOpen = false,
   }: {
     contact: Contact;
     messages: Message[];
@@ -42,6 +44,10 @@
     fileAction: (id: string, action: string) => void;
     /** Cancel a file offer still waiting to be sent. */
     cancelFile: (id: string) => void;
+    /** A message to scroll to and highlight (a search hit). */
+    focus?: { id: string } | null;
+    /** A dialog is open: Ctrl+F belongs to it, not to the chat. */
+    modalOpen?: boolean;
   } = $props();
 
   type Row = { at: number; m: Message; f?: undefined } | { at: number; f: Transfer; m?: undefined };
@@ -103,6 +109,7 @@
     }
     sendingImage = true;
     error = "";
+    pinned = false;
     try {
       const r = await sendImage(await base64(pasted.blob), stamp());
       if (r) error = r;
@@ -157,12 +164,126 @@
   );
 
   $effect(() => {
-    // Scroll to the newest message when the list grows or the chat changes.
+    // Scroll to the newest message when the list grows or the chat changes,
+    // unless the view is held at a message the person went looking for.
     void messages.length;
     void files.length;
     void contactId;
-    tick().then(() => list?.scrollTo({ top: list.scrollHeight }));
+    tick().then(() => {
+      if (!pinned) list?.scrollTo({ top: list.scrollHeight });
+    });
   });
+
+  // ----- going to a message ------------------------------------------------
+
+  // Held at a message found by search: new messages do not pull the view
+  // down until the person scrolls, sends or changes chat.
+  let pinned = false;
+  let flash = $state<string | null>(null);
+  let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function bringIntoView(id: string, highlight: boolean) {
+    const el = list?.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    pinned = true;
+    el.scrollIntoView({ block: "center" });
+    if (!highlight) return;
+    flash = id;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => (flash = null), 2500);
+  }
+
+  // Wheel, touch and grabbing the scroll bar are the person moving the
+  // list themselves.
+  const unpin = () => (pinned = false);
+
+  $effect(() => {
+    const f = focus;
+    if (f) untrack(() => tick().then(() => bringIntoView(f.id, true)));
+  });
+
+  // ----- find in this chat (Ctrl+F) -----------------------------------------
+
+  let finding = $state(false);
+  let findQ = $state("");
+  let findInput: HTMLInputElement | undefined = $state();
+  /** Ids of matching messages, newest first, and the query that found them. */
+  let found = $state<{ q: string; ids: string[] } | null>(null);
+  let findAt = $state(0);
+  let findError = $state("");
+  let findGeneration = 0;
+  const foundSet = $derived(new Set(found?.ids ?? []));
+  const currentHit = $derived(found?.ids[findAt] ?? null);
+
+  function openFind() {
+    finding = true;
+    tick().then(() => {
+      findInput?.focus();
+      findInput?.select();
+    });
+  }
+
+  function closeFind() {
+    finding = false;
+    findQ = "";
+    found = null;
+    findError = "";
+    findGeneration++;
+    input?.focus();
+  }
+
+  $effect(() => {
+    const term = finding ? searchQuery(findQ) : null;
+    const who = contactId;
+    const mine = ++findGeneration;
+    findError = "";
+    if (!term) {
+      found = null;
+      return;
+    }
+    const t = setTimeout(() => {
+      call<SearchHit[]>("search_messages", { query: term, contact: who })
+        .then((h) => {
+          if (mine !== findGeneration) return;
+          const here = new Set(untrack(() => messages).map((m) => m.id));
+          found = { q: term, ids: h.map((x) => x.id).filter((id) => here.has(id)) };
+          findAt = 0;
+          if (found.ids.length) tick().then(() => bringIntoView(found!.ids[0], false));
+        })
+        .catch((e) => {
+          if (mine !== findGeneration) return;
+          found = null;
+          findError = `ค้นไม่ได้: ${e}`;
+        });
+    }, 150);
+    return () => clearTimeout(t);
+  });
+
+  /** Enter goes to the older match, Shift+Enter to the newer one. */
+  function step(older: boolean) {
+    if (!found?.ids.length) return;
+    findAt = Math.max(0, Math.min(found.ids.length - 1, findAt + (older ? 1 : -1)));
+    bringIntoView(found.ids[findAt], false);
+  }
+
+  function findKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      step(!e.shiftKey);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind();
+    }
+  }
+
+  function windowKey(e: KeyboardEvent) {
+    if (modalOpen || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    if (e.key.toLowerCase() !== "f") return;
+    // The WebView's own find bar would only search what is on screen.
+    e.preventDefault();
+    openFind();
+  }
 
   // Only a different person resets the composer: the contact object is
   // replaced whenever the list reloads (a message arrives, someone comes
@@ -173,7 +294,16 @@
     draft = "";
     error = "";
     secretMode = false;
-    untrack(dropPasted);
+    pinned = false;
+    flash = null;
+    untrack(() => {
+      dropPasted();
+      if (finding) {
+        finding = false;
+        findQ = "";
+        found = null;
+      }
+    });
   });
 
   // Secrets are never queued: leave secret mode when the person goes offline.
@@ -187,6 +317,7 @@
     const text = draft.trim();
     if (!text || keyChanged || (offline && secretMode)) return;
     error = "";
+    pinned = false;
     const r = await (secretMode ? sendSecret(text) : send(text));
     if (r) error = r;
     else {
@@ -198,6 +329,8 @@
 
   const statusText = { queued: "รอส่ง", sent: "ส่งแล้ว", delivered: "ถึงแล้ว", read: "อ่านแล้ว", failed: "ส่งไม่สำเร็จ" };
 </script>
+
+<svelte:window onkeydown={windowKey} />
 
 <section class="chat" class:dropping data-drop-contact={contact.id} aria-label="ห้องแชทกับ {contact.name}">
   <header>
@@ -229,7 +362,43 @@
     </div>
   {/if}
 
-  <ol class="msgs" bind:this={list} aria-label="ข้อความ" aria-live="polite">
+  {#if finding}
+    <div class="find" role="search" aria-label="ค้นในแชทนี้">
+      <label for="find" class="sr">ค้นในแชทกับ {contact.name}</label>
+      <input
+        id="find"
+        class="field"
+        bind:this={findInput}
+        bind:value={findQ}
+        onkeydown={findKey}
+        placeholder="ค้นในแชทนี้"
+        autocomplete="off"
+        maxlength="200"
+      />
+      <span class="count" role="status">
+        {#if findError}{findError}{:else if found}{found.ids.length ? `${found.ids.length - findAt}/${found.ids.length}` : "ไม่พบ"}{/if}
+      </span>
+      <button type="button" class="icon" aria-label="ข้อความก่อนหน้า" disabled={!found || findAt >= found.ids.length - 1} onclick={() => step(true)}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 15l-6-6-6 6"></path></svg>
+      </button>
+      <button type="button" class="icon" aria-label="ข้อความถัดไป" disabled={!found || findAt <= 0} onclick={() => step(false)}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+      </button>
+      <button type="button" class="icon" aria-label="ปิดการค้น" onclick={closeFind}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+      </button>
+    </div>
+  {/if}
+
+  <ol
+    class="msgs"
+    bind:this={list}
+    aria-label="ข้อความ"
+    aria-live="polite"
+    onwheel={unpin}
+    ontouchmove={unpin}
+    onpointerdown={unpin}
+  >
     {#each rows as r (r.m ? r.m.id : `f${r.f.id}`)}
       {#if r.f}
         {@const f = r.f}
@@ -269,7 +438,7 @@
         </li>
       {:else}
       {@const m = r.m}
-      <li class:me={m.outgoing}>
+      <li class:me={m.outgoing} class:flash={flash === m.id} data-id={m.id}>
         {#if m.secret && !m.outgoing}
           <SecretCard id={m.id} from={contact.name} gone={m.status === "read"} />
         {:else if m.secret}
@@ -277,7 +446,8 @@
             🔒 ข้อความลับ · {m.status === "read" ? "เปิดอ่านแล้ว ลบจากทั้งสองเครื่อง" : "รอเปิดอ่าน"}
           </div>
         {:else}
-          <div class="bubble" class:waiting={m.status === "queued"}>{m.body}</div>
+          <!-- One line: the bubble keeps white space (pre-wrap). -->
+          <div class="bubble" class:waiting={m.status === "queued"}>{#if found && foundSet.has(m.id)}{#each markParts(m.body, found.q) as p, i (i)}{#if p.hit}<mark class:current={currentHit === m.id}>{p.text}</mark>{:else}{p.text}{/if}{/each}{:else}{m.body}{/if}</div>
           <span class="meta" class:bad={m.outgoing && m.status === "failed"}>
             {#if m.outgoing && m.status === "queued"}
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
@@ -550,6 +720,35 @@
   .me .bubble {
     background: var(--accent);
     color: var(--bg);
+  }
+  .me .bubble mark:not(.current) {
+    background: var(--bg);
+    color: var(--accent);
+  }
+  .flash .bubble {
+    outline: 2px solid var(--warn);
+    outline-offset: 2px;
+  }
+  .find {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .find .field {
+    height: 36px;
+    flex: 1;
+  }
+  .find .icon {
+    width: 36px;
+    height: 36px;
+  }
+  .count {
+    min-width: 56px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
   }
   .me .bubble.waiting {
     opacity: 0.6;

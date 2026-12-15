@@ -257,7 +257,8 @@ impl Database {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
-             PRAGMA journal_mode = WAL;",
+             PRAGMA journal_mode = WAL;
+             PRAGMA cache_size = -32000;",
         )?;
         let db = Self { conn };
         db.migrate()?;
@@ -695,35 +696,48 @@ impl Database {
     /// same timestamp keep their id order (ULIDs sort by time too).
     pub fn conversation(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, outgoing, body, created_at, status FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
              WHERE peer_id = ?1 ORDER BY created_at, id",
         )?;
-        let rows = stmt.query_map([contact.0 as i64], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, outgoing, body, created_at, status) = row?;
-            out.push(StoredMessage {
-                id: MessageId(id.try_into().map_err(|_| DbError::Corrupt("messages"))?),
-                contact,
-                direction: if outgoing {
-                    Direction::Outgoing
-                } else {
-                    Direction::Incoming
-                },
-                body,
-                created_at,
-                status: MessageStatus::from_code(status).ok_or(DbError::Corrupt("messages"))?,
-            });
+        let rows = stmt.query_map([contact.0 as i64], message_row)?;
+        rows.map(|r| stored_message(r?)).collect()
+    }
+
+    /// Messages whose body contains `needle`, newest first, at most `limit`.
+    /// ASCII letters match either case; everything else, Thai included,
+    /// must match exactly, anywhere in the body (Thai has no spaces between
+    /// words, so word-based full-text search would miss most of it).
+    /// `instr` takes the needle literally: `%` and `_` are not wildcards.
+    pub fn search_messages(
+        &self,
+        needle: &str,
+        contact: Option<ContactId>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, DbError> {
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        // Lowering every body costs about twice the scan, so only do it when
+        // the needle has a letter that has a case.
+        let sql = if needle.bytes().any(|b| b.is_ascii_alphabetic()) {
+            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
+             WHERE instr(lower(body), lower(?1)) > 0 AND (?2 IS NULL OR peer_id = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT ?3"
+        } else {
+            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
+             WHERE instr(body, ?1) > 0 AND (?2 IS NULL OR peer_id = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT ?3"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![
+                needle,
+                contact.map(|c| c.0 as i64),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            message_row,
+        )?;
+        rows.map(|r| stored_message(r?)).collect()
     }
 
     // ----- retention -----------------------------------------------------
@@ -993,6 +1007,36 @@ fn decode_trust(
         })));
     }
     simple_trust(code).ok_or(DbError::Corrupt("peers"))
+}
+
+type MessageRow = (Vec<u8>, i64, bool, String, i64, i64);
+
+fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
+}
+
+fn stored_message(
+    (id, peer, outgoing, body, created_at, status): MessageRow,
+) -> Result<StoredMessage, DbError> {
+    Ok(StoredMessage {
+        id: MessageId(id.try_into().map_err(|_| DbError::Corrupt("messages"))?),
+        contact: ContactId(peer as u64),
+        direction: if outgoing {
+            Direction::Outgoing
+        } else {
+            Direction::Incoming
+        },
+        body,
+        created_at,
+        status: MessageStatus::from_code(status).ok_or(DbError::Corrupt("messages"))?,
+    })
 }
 
 #[cfg(test)]
@@ -1334,6 +1378,117 @@ mod tests {
             .query_row("PRAGMA secure_delete", [], |r| r.get(0))
             .unwrap();
         assert_eq!(secure, 1);
+    }
+
+    #[test]
+    fn search_finds_text_anywhere_newest_first() {
+        let t = TempDb::new("search");
+        let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
+        db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+        db.save_contact(&contact(2, TrustState::Verified)).unwrap();
+        let (a, b) = (ContactId(1), ContactId(2));
+        for m in [
+            msg(1, a, 100, "ใบสั่งซื้อ PO-2027-0412 อนุมัติแล้ว"),
+            msg(2, b, 200, "พรุ่งนี้ประชุมห้องใหญ่บ่ายสอง"),
+            msg(3, a, 300, "ส่วนลด 100% ครับ"),
+            msg(4, a, 400, "ไฟล์ a_b.txt"),
+            msg(5, b, 500, "ห้องใหญ่เต็มแล้ว ย้ายไปห้องเล็ก"),
+            msg(6, a, 600, "100 บาท abb"),
+        ] {
+            db.insert_message(&m).unwrap();
+        }
+        let ids = |needle: &str, who: Option<ContactId>, limit: usize| -> Vec<u8> {
+            db.search_messages(needle, who, limit)
+                .unwrap()
+                .iter()
+                .map(|m| m.id.0[0])
+                .collect()
+        };
+
+        // Latin letters ignore case.
+        assert_eq!(ids("po-2027", None, 50), [1]);
+        // Thai in the middle of a sentence, newest first.
+        assert_eq!(ids("ห้องใหญ่", None, 50), [5, 2]);
+        // % and _ are plain characters.
+        assert_eq!(ids("100%", None, 50), [3]);
+        assert_eq!(ids("a_b", None, 50), [4]);
+        // One person only.
+        assert_eq!(ids("ห้องใหญ่", Some(a), 50), Vec::<u8>::new());
+        assert_eq!(ids("100", Some(a), 50), [6, 3]);
+        // The limit keeps the newest.
+        assert_eq!(ids("ห้อง", None, 1), [5]);
+        // The contact comes back with each hit.
+        assert_eq!(
+            db.search_messages("ห้องใหญ่", None, 50).unwrap()[0].contact,
+            b
+        );
+        // Nothing to look for finds nothing.
+        assert!(ids("", None, 50).is_empty());
+    }
+
+    /// 50,000 messages must search in under 300 ms once the page cache is
+    /// warm; the first search after opening is printed too. Run it by hand:
+    /// `cargo test -p app-core --release -- --ignored search_is_fast --nocapture`
+    #[test]
+    #[ignore]
+    fn search_is_fast() {
+        let t = TempDb::new("search-bench");
+        let keys = MemoryStore::default();
+        let db = Database::open(&t.path(), &keys).unwrap();
+        for c in 1..=20 {
+            db.save_contact(&contact(c, TrustState::Verified)).unwrap();
+        }
+        let words = [
+            "ประชุม",
+            "ส่งไฟล์",
+            "อนุมัติ",
+            "report",
+            "invoice",
+            "ห้องใหญ่",
+            "พรุ่งนี้",
+            "deadline",
+            "ลิงก์",
+            "ok ครับ",
+        ];
+        db.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..50_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let body = format!(
+                "{} {} เรื่องที่ {} ช่วยดูให้หน่อยนะครับ ขอบคุณมาก {}",
+                words[i as usize % 10],
+                words[(i as usize / 10) % 10],
+                i,
+                words[(i as usize / 100) % 10]
+            );
+            db.insert_message(&StoredMessage {
+                id: MessageId(id),
+                contact: ContactId(u64::from(i % 20) + 1),
+                direction: Direction::Incoming,
+                body,
+                created_at: i64::from(i),
+                status: MessageStatus::Delivered,
+            })
+            .unwrap();
+        }
+        db.conn.execute_batch("COMMIT").unwrap();
+        drop(db);
+
+        // Opened again, the first search reads every page from disk and
+        // decrypts it; later ones find them in the page cache.
+        let db = Database::open(&t.path(), &keys).unwrap();
+        let start = std::time::Instant::now();
+        db.search_messages("ไม่มีคำนี้", None, 50).unwrap();
+        println!("first search after opening: {:?}", start.elapsed());
+
+        for needle in ["เรื่องที่ 4999", "INVOICE", "ไม่มีคำนี้แน่นอน", "nothing-like-this"]
+        {
+            let start = std::time::Instant::now();
+            let hits = db.search_messages(needle, None, 50).unwrap().len();
+            let took = start.elapsed();
+            println!("{needle}: {hits} hits in {took:?}");
+            assert!(took.as_millis() < 300, "{needle} took {took:?}");
+        }
     }
 
     #[test]

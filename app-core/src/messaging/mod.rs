@@ -621,6 +621,17 @@ impl Messenger {
         lock(&self.inner.db).conversation(id)
     }
 
+    /// Stored messages containing `needle`, newest first; see
+    /// [`Database::search_messages`] for how text matches.
+    pub fn search(
+        &self,
+        needle: &str,
+        contact: Option<ContactId>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, DbError> {
+        lock(&self.inner.db).search_messages(needle, contact, limit)
+    }
+
     /// Send a chat message. It is stored as `Queued` and handed to the
     /// queue pump, which sends it now if the contact is reachable, or when it
     /// comes back (and, if its key changed, once the user accepts the new

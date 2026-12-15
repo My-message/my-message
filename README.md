@@ -28,12 +28,13 @@ Older versions and release notes are on the [Releases](https://github.com/My-mes
 - **Send to several people at once**, as in IP Messenger: Ctrl+click people on the radar or in the list (or press "ส่งถึงหลายคน"), then write one message or attach files. Each person gets it as a normal message in their own chat and does not see who else got it; dropping files on one of the chosen people sends them to all of them.
 - **Messages and files to people who are offline**: they wait on your device, encrypted, and are sent by themselves in the order you wrote them as soon as the other person is back online. Waiting items can be cancelled, and after 7 days they are marked as failed and can be sent again. There is no server, so your app has to keep running until then (closing the window keeps it in the tray). Secret messages are only sent while the other person is online.
 - **Paste screenshots**: press Win+Shift+S (or copy any image), then Ctrl+V in the chat. A preview shows first; press Enter or "ส่งภาพ" to send it as a PNG file.
+- **Search history**: type two or more characters in Ctrl+K to find messages in every chat, then pick one to open that chat at the message. Ctrl+F (Cmd+F on macOS) searches the open chat; Enter and Shift+Enter step through the matches. Thai words are found anywhere in a sentence. Only your own device is searched, and secret messages are never stored, so they never show up.
 - **Files in the chat**: every file you send or receive shows in that person's chat with its status, accept and decline buttons, and a thumbnail for images (click it to open the image).
 - **Files and folders** sent directly between devices: drop them on a person on the radar or into the chat. Transfers can be paused and resumed and are checked with a hash.
 - **Profiles** (name, department, picture) signed with the key.
 - **Chat history** kept on the device in an encrypted database (SQLCipher), with optional auto-delete and a PIN app lock.
 - **Starts at login**, hidden in the tray, so messages reach you and waiting items go out without you opening the app. Offered on first run (on by default for new installs) and switched in Settings › ความปลอดภัยและเครือข่าย.
-- **Desktop features**: Ctrl+K to find people and run commands, tray icon, a quick-reply window (Ctrl+Shift+Space), a floating dock, notifications and in-app updates.
+- **Desktop features**: Ctrl+K to find people and messages and to run commands, tray icon, a quick-reply window (Ctrl+Shift+Space), a floating dock, notifications and in-app updates.
 
 Not included yet: group chat and mobile apps. Talking to the original IP Messenger is deliberately not supported, because its protocol is not encrypted.
 
