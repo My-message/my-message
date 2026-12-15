@@ -114,6 +114,13 @@ chats[1].unshift(
   }),
 );
 
+// Away: ours, and นภา's (already away, so she answers once by herself).
+const AWAY_DEFAULT = "ตอนนี้ไม่อยู่ที่เครื่อง จะตอบกลับเมื่อกลับมาครับ/ค่ะ";
+const awayState = { away: false, reply_on: true, message: AWAY_DEFAULT, default_message: AWAY_DEFAULT, max: 500 };
+let napaAnswered = false;
+// One auto-reply we sent while away earlier, to show the label on our side.
+chats[2].push({ ...msg(2, true, AWAY_DEFAULT, 30), auto: true });
+
 const pendingOf = (contact: number) =>
   (chats[contact] ?? []).filter((m) => m.status === "queued").length +
   transfers.filter((t) => t.outbox && t.contact === contact && t.status === "queued").length;
@@ -215,6 +222,15 @@ const handlers: Record<string, (a: any) => any> = {
       }, ms);
     step("sent", 50);
     step("delivered", 400);
+    // นภา is away: her app answers the first message by itself.
+    if (c.presence === "away" && !napaAnswered) {
+      napaAnswered = true;
+      setTimeout(() => {
+        const r = { ...msg(a.contact, false, "ลาพักร้อนถึงวันศุกร์ค่ะ เรื่องด่วนติดต่อคุณธนาได้เลย", 0, "delivered"), auto: true };
+        chats[a.contact].push(r);
+        emit("core", { kind: "message", message: r });
+      }, 600);
+    }
     return m;
   },
   send_text_many: (a) =>
@@ -342,6 +358,19 @@ const handlers: Record<string, (a: any) => any> = {
   hide_secret: () => {},
   set_capture_protection: () => true,
   settings: () => ({ ...settings, has_pin: pin !== null }),
+  away_state: () => ({ ...awayState }),
+  set_away: (a) => {
+    if (a.replyOn) {
+      const t = String(a.message ?? "").trim();
+      if (!t) throw "ใส่ข้อความตอบกลับก่อน";
+      if ([...t].length > awayState.max) throw `ข้อความตอบกลับยาวได้ไม่เกิน ${awayState.max} ตัวอักษร`;
+      awayState.message = t;
+    }
+    awayState.reply_on = a.replyOn;
+    awayState.away = a.away;
+    emit("away", { ...awayState });
+    return { ...awayState };
+  },
   set_flag: (a) => {
     (settings as any)[a.key] = a.on;
   },

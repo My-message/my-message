@@ -55,6 +55,18 @@ export interface Message {
   status: "queued" | "sent" | "delivered" | "read" | "failed";
   /** UI only: a burn-after-read secret (body is never filled). */
   secret?: boolean;
+  /** Sent by the away auto-reply (ours or theirs). */
+  auto?: boolean;
+}
+
+/** Away and its auto-reply (`away_state`, `set_away`, the `away` event). */
+export interface AwayState {
+  away: boolean;
+  reply_on: boolean;
+  message: string;
+  default_message: string;
+  /** Longest message, in characters. */
+  max: number;
 }
 
 export interface Me {

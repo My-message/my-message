@@ -452,6 +452,7 @@
             {#if m.outgoing && m.status === "queued"}
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
             {/if}
+            {#if m.auto}<span class="auto">ตอบกลับอัตโนมัติ ·</span>{/if}
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
             {#if m.outgoing && m.status === "queued"}
               <button type="button" class="link" aria-label="ยกเลิกข้อความที่รอส่ง" onclick={() => cancel(m.id)}>ยกเลิก</button>
@@ -724,6 +725,9 @@
   .me .bubble mark:not(.current) {
     background: var(--bg);
     color: var(--accent);
+  }
+  .auto {
+    color: var(--warn);
   }
   .flash .bubble {
     outline: 2px solid var(--warn);

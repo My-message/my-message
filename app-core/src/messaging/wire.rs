@@ -58,6 +58,12 @@ pub enum Wire {
         id: [u8; 16],
         created_at: i64,
         body: String,
+        /// Sent by the away auto-reply. Never answered automatically, so two
+        /// people away cannot reply to each other forever. Left out when
+        /// false: ordinary messages encode exactly as before, and builds
+        /// without the field read an auto-reply as an ordinary message.
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto: bool,
     },
     AckDelivered {
         id: [u8; 16],
@@ -129,6 +135,10 @@ pub enum WireError {
     TooLong,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 impl Wire {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -190,6 +200,13 @@ mod tests {
                 id: [1; 16],
                 created_at: 7,
                 body: "สวัสดี".into(),
+                auto: false,
+            },
+            Wire::Msg {
+                id: [1; 16],
+                created_at: 7,
+                body: "ไม่อยู่".into(),
+                auto: true,
             },
             Wire::AckDelivered { id: [2; 16] },
             Wire::AckRead {
@@ -267,6 +284,45 @@ mod tests {
         assert_eq!(Wire::decode(&bytes).unwrap(), Wire::Unknown);
     }
 
+    /// A message as builds before auto-replies wrote it.
+    #[derive(Serialize)]
+    struct OldMsg {
+        r#type: &'static str,
+        id: [u8; 16],
+        created_at: i64,
+        body: &'static str,
+    }
+
+    #[test]
+    fn messages_from_older_builds_are_not_auto_replies() {
+        let mut bytes = Vec::new();
+        let old = OldMsg {
+            r#type: "msg",
+            id: [7; 16],
+            created_at: 5,
+            body: "สวัสดี",
+        };
+        ciborium::into_writer(&old, &mut bytes).unwrap();
+        assert_eq!(
+            Wire::decode(&bytes).unwrap(),
+            Wire::Msg {
+                id: [7; 16],
+                created_at: 5,
+                body: "สวัสดี".into(),
+                auto: false,
+            }
+        );
+        // And an ordinary message is the same bytes it always was, so older
+        // builds read it as before.
+        let now = Wire::Msg {
+            id: [7; 16],
+            created_at: 5,
+            body: "สวัสดี".into(),
+            auto: false,
+        };
+        assert_eq!(now.encode(), bytes);
+    }
+
     #[test]
     fn junk_and_oversized_bodies_are_rejected() {
         assert!(matches!(
@@ -277,6 +333,7 @@ mod tests {
             id: [0; 16],
             created_at: 0,
             body: "x".repeat(MAX_BODY_BYTES + 1),
+            auto: false,
         };
         assert_eq!(Wire::decode(&big.encode()), Err(WireError::TooLong));
     }

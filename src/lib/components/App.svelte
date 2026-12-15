@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { call, inTauri, on, why, type Contact, type Me, type Message, type Transfer } from "../api";
+  import { call, inTauri, on, why, type AwayState, type Contact, type Me, type Message, type Transfer } from "../api";
+  import Away from "./Away.svelte";
   import { pickFiles } from "../pick";
   import Chat from "./Chat.svelte";
   import ContactList from "./ContactList.svelte";
@@ -23,7 +24,17 @@
   /** Secrets received this session, per contact (never stored). */
   let secrets = $state<Record<number, Message[]>>({});
   let transfers = $state<Transfer[]>([]);
-  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi">("");
+  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi" | "away">("");
+  let away = $state<AwayState | null>(null);
+
+  async function back() {
+    if (!away) return;
+    try {
+      away = await call<AwayState>("set_away", { away: false, replyOn: away.reply_on, message: away.message });
+    } catch (e) {
+      say(why(e));
+    }
+  }
   /** People chosen for a message to several people. */
   let picked = $state<number[]>([]);
   /** Choosing mode: a click on a person toggles instead of opening the chat. */
@@ -124,6 +135,7 @@
   $effect(() => {
     loadContacts();
     loadTransfers();
+    call<AwayState>("away_state").then((s) => (away = s)).catch(() => {});
     const offs = [
       on<any>("core", (p) => {
         switch (p.kind) {
@@ -171,6 +183,7 @@
         }
       }),
       on("presence", loadContacts),
+      on<AwayState>("away", (s) => (away = s)),
       on<number>("open-chat", (id) => pick(id)),
     ];
     const t = setInterval(loadContacts, 15_000);
@@ -399,6 +412,8 @@
     { label: "ยืนยันตัวตนคนที่เปิดแชทอยู่", run: () => selected !== null && openVerify(selected) },
     { label: "แสดงลายนิ้วมือของฉัน", run: () => (modal = "settings") },
     { label: "ตั้งค่า", run: () => (modal = "settings") },
+    { label: "ตั้งสถานะไม่อยู่ / ตอบกลับอัตโนมัติ", run: () => (modal = "away") },
+    { label: "กลับมาแล้ว (เลิกสถานะไม่อยู่)", run: back },
     {
       label: "เปลี่ยนสถานะ ซ่อนตัว/แสดงตัวบนเรดาร์",
       run: async () => {
@@ -412,7 +427,7 @@
   ];
 </script>
 
-<div class="app" class:narrow class:inchat={narrow && current}>
+<div class="app" class:narrow class:inchat={narrow && current} class:isaway={away?.away}>
   <header class="top">
     <span class="logo">
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="5" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="1.6" fill="#3DD6B5"></circle></svg>
@@ -420,6 +435,9 @@
     </span>
     <button class="search" onclick={() => (modal = "palette")} aria-keyshortcuts="Control+K" aria-label="ค้นหาคน หรือพิมพ์คำสั่ง (Ctrl+K)">
       <span>ค้นหาคน หรือพิมพ์คำสั่ง</span><kbd>Ctrl K</kbd>
+    </button>
+    <button class="status" class:off={away?.away} onclick={() => (modal = "away")} aria-label="สถานะของฉัน: {away?.away ? 'ไม่อยู่' : 'ออนไลน์'} (กดเพื่อเปลี่ยน)">
+      <span class="dot" aria-hidden="true"></span>{away?.away ? "ไม่อยู่" : "ออนไลน์"}
     </button>
     <span class="lan" role="status"><span class="dot" aria-hidden="true"></span>LAN · {online} คนออนไลน์</span>
     <button class="ib" onclick={() => (modal = "transfers")} aria-label="ศูนย์ส่งไฟล์{offers ? ` มีคำขอ ${offers}` : ''}">
@@ -433,6 +451,17 @@
       <Avatar name={me.name} avatar={me.avatar} kp={me.keyprint} tone={me.tone} size={30} />
     </button>
   </header>
+
+  {#if away?.away}
+    <div class="awaybar" role="status">
+      <span class="grow">
+        คุณตั้งสถานะไม่อยู่ ·
+        {#if away.reply_on}ตอบกลับอัตโนมัติ: “{away.message}”{:else}ไม่ได้ตอบกลับอัตโนมัติ{/if}
+      </span>
+      <button class="btn small" onclick={() => (modal = "away")}>แก้ไข</button>
+      <button class="btn small primary" onclick={back}>กลับมาแล้ว</button>
+    </div>
+  {/if}
 
   <aside aria-label="คนในวง LAN">
     <Radar {contacts} {selected} {dropTarget} {pick} {picked} {picking} {toggle} />
@@ -512,6 +541,10 @@
       }}
     />
   </Modal>
+{:else if modal === "away" && away}
+  <Modal label="สถานะไม่อยู่" close={() => (modal = "")} width="480px">
+    <Away current={away} saved={(s) => (away = s)} close={() => (modal = "")} />
+  </Modal>
 {:else if modal === "settings"}
   <Modal label="ตั้งค่า" close={() => (modal = "")} width="920px">
     <Settings {me} {version} saved={(m) => ((me = m), loadContacts())} close={() => (modal = "")} />
@@ -525,6 +558,44 @@
     grid-template-columns: 320px minmax(0, 1fr);
     grid-template-rows: 56px minmax(0, 1fr);
     grid-template-areas: "top top" "aside main";
+  }
+  .app.isaway {
+    grid-template-rows: 56px auto minmax(0, 1fr);
+    grid-template-areas: "top top" "away away" "aside main";
+  }
+  .awaybar {
+    grid-area: away;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: #2a2210;
+    border-bottom: 1px solid var(--warn);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .awaybar .grow {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--line3);
+    border-radius: 99px;
+    background: transparent;
+    color: var(--soft);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .status.off .dot {
+    background: var(--warn);
   }
   .top {
     grid-area: top;
@@ -706,6 +777,12 @@
   }
   .narrow.inchat {
     grid-template-areas: "top" "main";
+  }
+  .narrow.isaway {
+    grid-template-areas: "top" "away" "aside";
+  }
+  .narrow.inchat.isaway {
+    grid-template-areas: "top" "away" "main";
   }
   .narrow.inchat aside {
     display: none;

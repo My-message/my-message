@@ -142,6 +142,7 @@ fn the_same_message_sent_twice_shows_once() {
         id: new_message_id(now_ms()).0,
         created_at: now_ms(),
         body: "once".into(),
+        auto: false,
     };
     a.m.inner.deliver(&c, &w, None).unwrap();
     a.m.inner.deliver(&c, &w, None).unwrap();
@@ -689,6 +690,7 @@ fn cancelled_messages_never_leave_and_old_ones_expire_and_can_be_retried() {
         body: "เก่ามาก".into(),
         created_at: now_ms() - 8 * 86_400_000,
         status: MessageStatus::Queued,
+        auto: false,
     };
     lock(&a.m.inner.db).insert_message(&old).unwrap();
     a.m.inner.pump_once();
@@ -845,4 +847,119 @@ fn twenty_people_get_one_message_each_within_ten_seconds() {
     for (o, _, a_at) in &others {
         assert_eq!(bodies_from(o, *a_at), ["ถึงทุกคน"], "exactly once");
     }
+}
+
+// ----- away auto-reply -----------------------------------------------------
+
+/// Messages from `who` that reached `n`, as (body, auto), oldest first.
+fn incoming(n: &Node, who: ContactId) -> Vec<(String, bool)> {
+    n.m.conversation(who)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.direction == Direction::Incoming)
+        .map(|m| (m.body, m.auto))
+        .collect()
+}
+
+fn auto_replied(e: &UiEvent) -> bool {
+    matches!(e, UiEvent::AutoReplied(_))
+}
+
+#[test]
+fn away_answers_each_person_once() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    b.m.set_auto_reply(Some("ประชุมอยู่ครับ".into()));
+
+    a.m.send_text(b_at_a, "หนึ่ง").unwrap();
+    let Some(UiEvent::AutoReplied(r)) = b.wait(SEC, auto_replied) else {
+        panic!("no auto-reply")
+    };
+    assert_eq!(
+        (r.contact, r.body.as_str(), r.auto),
+        (a_at_b, "ประชุมอยู่ครับ", true)
+    );
+    assert_eq!(r.direction, Direction::Outgoing);
+
+    // It reaches a marked as an auto-reply, as a message a can see.
+    let Some(UiEvent::Message(got)) = a.wait(SEC, |e| matches!(e, UiEvent::Message(_))) else {
+        panic!("auto-reply did not arrive")
+    };
+    assert!(got.auto);
+    assert_eq!(got.body, "ประชุมอยู่ครับ");
+
+    // A second message gets no second answer.
+    a.m.send_text(b_at_a, "สอง").unwrap();
+    assert!(b.wait(SEC, |e| matches!(e, UiEvent::Message(_))).is_some());
+    assert!(b.wait(SEC / 2, auto_replied).is_none());
+    assert_eq!(incoming(&a, b_at_a), [("ประชุมอยู่ครับ".to_owned(), true)]);
+    // b's side keeps the answer, marked, in the chat with a.
+    let mine: Vec<_> =
+        b.m.conversation(a_at_b)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.direction == Direction::Outgoing)
+            .map(|m| m.auto)
+            .collect();
+    assert_eq!(mine, [true]);
+}
+
+#[test]
+fn going_away_again_answers_again_and_coming_back_stops() {
+    let (a, b, b_at_a, _) = pair();
+    b.m.set_auto_reply(Some("ไม่อยู่".into()));
+    a.m.send_text(b_at_a, "หนึ่ง").unwrap();
+    assert!(b.wait(SEC, auto_replied).is_some());
+
+    // A new spell away: a is answered again.
+    b.m.set_auto_reply(Some("พักเที่ยง".into()));
+    a.m.send_text(b_at_a, "สอง").unwrap();
+    let Some(UiEvent::AutoReplied(r)) = b.wait(SEC, auto_replied) else {
+        panic!("not answered again")
+    };
+    assert_eq!(r.body, "พักเที่ยง");
+
+    // Back: no more answers.
+    b.m.set_auto_reply(None);
+    a.m.send_text(b_at_a, "สาม").unwrap();
+    assert!(b.wait(SEC, |e| matches!(e, UiEvent::Message(_))).is_some());
+    assert!(b.wait(SEC / 2, auto_replied).is_none());
+
+    // Blank text is the same as off.
+    b.m.set_auto_reply(Some("   ".into()));
+    a.m.send_text(b_at_a, "สี่").unwrap();
+    assert!(b.wait(SEC, |e| matches!(e, UiEvent::Message(_))).is_some());
+    assert!(b.wait(SEC / 2, auto_replied).is_none());
+}
+
+#[test]
+fn two_people_away_do_not_answer_each_other() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    a.m.set_auto_reply(Some("a ไม่อยู่".into()));
+    b.m.set_auto_reply(Some("b ไม่อยู่".into()));
+
+    a.m.send_text(b_at_a, "ฝากไว้ก่อนออก").unwrap();
+    assert!(b.wait(SEC, auto_replied).is_some());
+    // a gets b's answer, and does not answer it.
+    assert!(
+        a.wait(SEC, |e| matches!(e, UiEvent::Message(m) if m.auto))
+            .is_some()
+    );
+    assert!(a.wait(SEC / 2, auto_replied).is_none());
+    assert!(incoming(&b, a_at_b).iter().all(|(_, auto)| !auto));
+}
+
+#[test]
+fn a_secret_is_answered_too() {
+    let (a, b, b_at_a, _) = pair();
+    b.m.set_auto_reply(Some("ไม่อยู่".into()));
+    a.m.send_secret(b_at_a, "ความลับ").unwrap();
+    let Some(UiEvent::AutoReplied(r)) = b.wait(SEC, auto_replied) else {
+        panic!("secret not answered")
+    };
+    // The answer is an ordinary message, never a secret.
+    assert!(r.auto);
+    assert!(
+        a.wait(SEC, |e| matches!(e, UiEvent::Message(m) if m.auto))
+            .is_some()
+    );
 }

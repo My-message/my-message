@@ -155,6 +155,9 @@ pub enum Composer {
 pub enum UiEvent {
     /// A new incoming message (duplicates are not reported).
     Message(StoredMessage),
+    /// The away auto-reply was queued for someone who wrote to us. Shown in
+    /// the chat like a message we sent; not something to notify about.
+    AutoReplied(StoredMessage),
     /// One of our messages changed status (delivered, read, failed).
     Status {
         contact: ContactId,
@@ -294,6 +297,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The away auto-reply: the text, and who has had it since it was set.
+#[derive(Default)]
+struct AwayReply {
+    text: Option<String>,
+    replied: HashSet<ContactId>,
+}
+
 struct Inner {
     me: Identity,
     db: Mutex<Database>,
@@ -311,6 +321,7 @@ struct Inner {
     fetcher: Mutex<AvatarFetcher>,
     transfers: Mutex<HashMap<TransferId, files::Transfer>>,
     auto_accept: Mutex<Option<PathBuf>>,
+    away: Mutex<AwayReply>,
     /// Wakes the queue pump.
     wake: Mutex<Sender<()>>,
     /// Contacts whose queue a worker thread is sending right now.
@@ -379,6 +390,7 @@ impl Messenger {
             fetcher: Mutex::new(AvatarFetcher::default()),
             transfers: Mutex::new(HashMap::new()),
             auto_accept: Mutex::new(None),
+            away: Mutex::new(AwayReply::default()),
             wake: Mutex::new(wake_tx),
             flushing: Mutex::new(HashSet::new()),
             workers: AtomicUsize::new(0),
@@ -646,6 +658,16 @@ impl Messenger {
         Ok(msg)
     }
 
+    /// Answer each person who writes (a message or a secret) once with
+    /// `text`, until this is called again; `None` stops answering. Every
+    /// call starts afresh, so a new spell away answers everyone again.
+    /// Auto-replies are never answered, and neither are files.
+    pub fn set_auto_reply(&self, text: Option<String>) {
+        let mut a = lock(&self.inner.away);
+        a.text = text.filter(|t| !t.trim().is_empty() && t.len() <= MAX_BODY_BYTES);
+        a.replied.clear();
+    }
+
     /// Send the same text to each of `to`, as a separate message in each
     /// person's own chat (with its own id and status). One person's failure
     /// does not stop the others; the result says how it went for each.
@@ -671,26 +693,7 @@ impl Messenger {
 
     /// Store `body` for `to` as a queued message (the pump sends it).
     fn queue_text(&self, to: ContactId, body: &str) -> Result<StoredMessage, SendError> {
-        if lock(&self.inner.book).get(to).is_none() {
-            return Err(SendError::UnknownContact);
-        }
-        let now = now_ms();
-        let msg = StoredMessage {
-            id: new_message_id(now),
-            contact: to,
-            direction: Direction::Outgoing,
-            body: body.to_owned(),
-            created_at: now,
-            status: MessageStatus::Queued,
-        };
-        {
-            let db = lock(&self.inner.db);
-            if db.queued_count(to)? >= MAX_QUEUED {
-                return Err(SendError::QueueFull);
-            }
-            db.insert_message(&msg)?;
-        }
-        Ok(msg)
+        self.inner.queue_message(to, body, false)
     }
 
     /// Cancel a message that is still waiting. Fails with `NotQueued` once
@@ -863,6 +866,63 @@ impl Inner {
         let _ = lock(&self.events).send(e);
     }
 
+    /// Store a message to `to` as queued, for the pump to send.
+    fn queue_message(
+        &self,
+        to: ContactId,
+        body: &str,
+        auto: bool,
+    ) -> Result<StoredMessage, SendError> {
+        if lock(&self.book).get(to).is_none() {
+            return Err(SendError::UnknownContact);
+        }
+        let now = now_ms();
+        let msg = StoredMessage {
+            id: new_message_id(now),
+            contact: to,
+            direction: Direction::Outgoing,
+            body: body.to_owned(),
+            created_at: now,
+            status: MessageStatus::Queued,
+            auto,
+        };
+        {
+            let db = lock(&self.db);
+            if db.queued_count(to)? >= MAX_QUEUED {
+                return Err(SendError::QueueFull);
+            }
+            db.insert_message(&msg)?;
+        }
+        Ok(msg)
+    }
+
+    /// `from` wrote to us: send the away auto-reply, if one is set and they
+    /// have not had it yet.
+    fn auto_reply(&self, from: ContactId) {
+        let text = {
+            let mut a = lock(&self.away);
+            let Some(text) = a.text.clone() else {
+                return;
+            };
+            // Claimed before queueing, so two messages arriving together
+            // cannot both get an answer.
+            if !a.replied.insert(from) {
+                return;
+            }
+            text
+        };
+        match self.queue_message(from, &text, true) {
+            Ok(m) => {
+                self.emit(UiEvent::AutoReplied(m));
+                self.wake();
+            }
+            // Their queue is full: try again on their next message.
+            Err(_) => {
+                lock(&self.away).replied.remove(&from);
+            }
+        }
+    }
+
     fn wake(&self) {
         let _ = lock(&self.wake).send(());
     }
@@ -969,6 +1029,7 @@ impl Inner {
                 id: m.id.0,
                 created_at: m.created_at,
                 body: m.body.clone(),
+                auto: m.auto,
             };
             if self.deliver(&c, &wire, None).is_err() {
                 // Back in the queue, unless an ack got here first.
@@ -1216,6 +1277,7 @@ impl Inner {
                 id,
                 created_at,
                 body,
+                auto,
             } => {
                 let m = StoredMessage {
                     id: MessageId(id),
@@ -1224,6 +1286,7 @@ impl Inner {
                     body,
                     created_at,
                     status: MessageStatus::Delivered,
+                    auto,
                 };
                 let new = lock(&self.db).insert_message(&m).unwrap_or(false);
                 // Ack duplicates too: the sender may have missed our first ack.
@@ -1231,6 +1294,9 @@ impl Inner {
                 if new {
                     self.first_contact(from);
                     self.emit(UiEvent::Message(m));
+                    if !auto {
+                        self.auto_reply(from);
+                    }
                 }
             }
             Wire::AckDelivered { id } => {
@@ -1257,6 +1323,7 @@ impl Inner {
                         id: MessageId(id),
                         created_at,
                     });
+                    self.auto_reply(from);
                 }
             }
             Wire::SecretOpened { id } => {

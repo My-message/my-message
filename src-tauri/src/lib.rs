@@ -5,7 +5,7 @@ mod core;
 mod pasted;
 mod search;
 
-use crate::core::{Core, keys, lock};
+use crate::core::{Core, DEFAULT_AWAY_MESSAGE, MAX_AWAY_MESSAGE, keys, lock};
 use app_core::applock;
 use app_core::db::{
     Direction, MessageId, MessageStatus, OutboxFile, OutboxStatus, StoredMessage, TransferRecord,
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -92,6 +92,7 @@ fn message(m: &StoredMessage) -> Value {
         "body": m.body,
         "created_at": m.created_at,
         "status": status_name(m.status),
+        "auto": m.auto,
     })
 }
 
@@ -916,6 +917,83 @@ fn set_flag(s: State<'_, Shared>, key: String, on: bool) -> Res<()> {
     Ok(())
 }
 
+// ----- away ------------------------------------------------------------------
+
+/// The tray's "ไม่อยู่" item, kept to tick it when away changes elsewhere.
+struct AwayMenu(CheckMenuItem<tauri::Wry>);
+
+fn away_json(c: &Core) -> Value {
+    let (away, reply_on, message) = c.away();
+    json!({ "away": away, "reply_on": reply_on, "message": message,
+        "default_message": DEFAULT_AWAY_MESSAGE, "max": MAX_AWAY_MESSAGE })
+}
+
+/// The auto-reply as it will be sent, or why it cannot be.
+fn away_message(text: &str) -> Res<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("ใส่ข้อความตอบกลับก่อน".into());
+    }
+    if t.chars().count() > MAX_AWAY_MESSAGE {
+        return Err(format!("ข้อความตอบกลับยาวได้ไม่เกิน {MAX_AWAY_MESSAGE} ตัวอักษร"));
+    }
+    Ok(t.to_owned())
+}
+
+/// After away changed: put it to work, tick the tray, tell every window.
+fn away_changed(app: &AppHandle, c: &Core) {
+    c.apply_away();
+    if let Some(m) = app.try_state::<AwayMenu>() {
+        let _ = m.0.set_checked(c.away().0);
+    }
+    let _ = app.emit("away", away_json(c));
+}
+
+#[tauri::command]
+fn away_state(s: State<'_, Shared>) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    Ok(away_json(&c))
+}
+
+/// Set away (or back) and the auto-reply. The message is checked only when
+/// the auto-reply is on; with it off the stored message is kept as it was.
+#[tauri::command]
+fn set_away(app: AppHandle, away: bool, reply_on: bool, message: String) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let message = if reply_on {
+        Some(away_message(&message)?)
+    } else {
+        None
+    };
+    let flag = |on: bool| Some(if on { "1" } else { "0" });
+    let m = &c.messenger;
+    if let Some(text) = &message {
+        m.set_setting(keys::AWAY_MESSAGE, Some(text)).map_err(err)?;
+    }
+    m.set_setting(keys::AWAY_REPLY, flag(reply_on))
+        .map_err(err)?;
+    m.set_setting(keys::AWAY, flag(away)).map_err(err)?;
+    away_changed(&app, &c);
+    Ok(away_json(&c))
+}
+
+/// The tray item: away or back, keeping the stored auto-reply. Works while
+/// the app is locked, since it shows nothing.
+fn toggle_away(app: &AppHandle) {
+    let Ok(c) = core(&app.state::<Shared>()) else {
+        return;
+    };
+    let away = !c.away().0;
+    if c.messenger
+        .set_setting(keys::AWAY, Some(if away { "1" } else { "0" }))
+        .is_ok()
+    {
+        away_changed(app, &c);
+    }
+}
+
 /// The argument the OS passes when it starts the app at login.
 const AUTOSTART_ARG: &str = "--autostart";
 
@@ -1184,6 +1262,8 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                     );
                     json!({ "kind": "message", "message": message(m) })
                 }
+                // Ours: into the chat like a message we sent, no notification.
+                UiEvent::AutoReplied(m) => json!({ "kind": "message", "message": message(m) }),
                 UiEvent::Status {
                     contact,
                     id,
@@ -1287,8 +1367,11 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let away_now = core(&app.state::<Shared>()).is_ok_and(|c| c.away().0);
+    let away = CheckMenuItem::with_id(app, "away", "ไม่อยู่", true, away_now, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "ออกจากแอป", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &dock, &quick, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &dock, &quick, &away, &quit])?;
+    app.manage(AwayMenu(away));
     let mut b = TrayIconBuilder::with_id("main")
         .tooltip("my-message")
         .menu(&menu)
@@ -1301,6 +1384,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = show_window(app.clone(), "dock".into(), true);
             }
             "quick" => toggle_quick(app),
+            "away" => toggle_away(app),
             "quit" => quit_app(app),
             _ => {}
         })
@@ -1419,6 +1503,8 @@ pub fn run() {
             chat_files,
             image_thumb,
             search_messages,
+            away_state,
+            set_away,
             open_file,
             cancel_message,
             retry_message,
@@ -1457,6 +1543,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_away_message_must_say_something_and_not_too_much() {
+        assert_eq!(away_message("  ประชุมอยู่  ").unwrap(), "ประชุมอยู่");
+        assert!(away_message("   ").is_err());
+        assert!(away_message(&"ก".repeat(MAX_AWAY_MESSAGE)).is_ok());
+        // Characters, not bytes: 500 Thai letters are 1,500 bytes.
+        assert!(away_message(&"ก".repeat(MAX_AWAY_MESSAGE + 1)).is_err());
+    }
 
     const WHO: ContactId = ContactId(7);
 

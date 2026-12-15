@@ -27,7 +27,7 @@ pub fn keychain_store() -> KeychainStore {
 }
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -138,6 +138,8 @@ pub struct StoredMessage {
     pub body: String,
     pub created_at: i64,
     pub status: MessageStatus,
+    /// Sent by the away auto-reply (ours or theirs).
+    pub auto: bool,
 }
 
 /// State of a file offer waiting for an offline recipient.
@@ -281,6 +283,9 @@ impl Database {
         if found < 2 {
             self.conn.execute_batch(SCHEMA_V2)?;
         }
+        if found < 3 {
+            self.conn.execute_batch(SCHEMA_V3)?;
+        }
         Ok(())
     }
 
@@ -352,15 +357,16 @@ impl Database {
     /// stored (a duplicate delivery), which is then left unchanged.
     pub fn insert_message(&self, m: &StoredMessage) -> Result<bool, DbError> {
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (id, peer_id, outgoing, body, created_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR IGNORE INTO messages (id, peer_id, outgoing, body, created_at, status, auto)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 m.id.0.as_slice(),
                 m.contact.0 as i64,
                 m.direction == Direction::Outgoing,
                 m.body,
                 m.created_at,
-                m.status.code()
+                m.status.code(),
+                m.auto
             ],
         )?;
         Ok(n == 1)
@@ -696,7 +702,7 @@ impl Database {
     /// same timestamp keep their id order (ULIDs sort by time too).
     pub fn conversation(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
              WHERE peer_id = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([contact.0 as i64], message_row)?;
@@ -720,11 +726,11 @@ impl Database {
         // Lowering every body costs about twice the scan, so only do it when
         // the needle has a letter that has a case.
         let sql = if needle.bytes().any(|b| b.is_ascii_alphabetic()) {
-            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
              WHERE instr(lower(body), lower(?1)) > 0 AND (?2 IS NULL OR peer_id = ?2)
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         } else {
-            "SELECT id, peer_id, outgoing, body, created_at, status FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
              WHERE instr(body, ?1) > 0 AND (?2 IS NULL OR peer_id = ?2)
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         };
@@ -966,6 +972,14 @@ PRAGMA user_version = 2;
 COMMIT;
 ";
 
+/// Version 3: messages sent by the away auto-reply are marked.
+const SCHEMA_V3: &str = "
+BEGIN;
+ALTER TABLE messages ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
+COMMIT;
+";
+
 fn encode_trust(s: &TrustState) -> (i64, Option<PublicId>, Option<i64>) {
     match s {
         TrustState::New => (0, None, None),
@@ -1009,7 +1023,9 @@ fn decode_trust(
     simple_trust(code).ok_or(DbError::Corrupt("peers"))
 }
 
-type MessageRow = (Vec<u8>, i64, bool, String, i64, i64);
+/// A message row, as `SELECT id, peer_id, outgoing, body, created_at,
+/// status, auto` gives it.
+type MessageRow = (Vec<u8>, i64, bool, String, i64, i64, bool);
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok((
@@ -1019,11 +1035,12 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         r.get(3)?,
         r.get(4)?,
         r.get(5)?,
+        r.get(6)?,
     ))
 }
 
 fn stored_message(
-    (id, peer, outgoing, body, created_at, status): MessageRow,
+    (id, peer, outgoing, body, created_at, status, auto): MessageRow,
 ) -> Result<StoredMessage, DbError> {
     Ok(StoredMessage {
         id: MessageId(id.try_into().map_err(|_| DbError::Corrupt("messages"))?),
@@ -1036,6 +1053,7 @@ fn stored_message(
         body,
         created_at,
         status: MessageStatus::from_code(status).ok_or(DbError::Corrupt("messages"))?,
+        auto,
     })
 }
 
@@ -1086,6 +1104,7 @@ mod tests {
             body: body.into(),
             created_at,
             status: MessageStatus::Delivered,
+            auto: false,
         }
     }
 
@@ -1161,7 +1180,7 @@ mod tests {
     fn schema_has_the_five_tables() {
         let t = TempDb::new("schema");
         let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let mut names: Vec<String> = db
             .conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -1468,6 +1487,7 @@ mod tests {
                 body,
                 created_at: i64::from(i),
                 status: MessageStatus::Delivered,
+                auto: false,
             })
             .unwrap();
         }
@@ -1697,12 +1717,55 @@ mod tests {
             conn.execute_batch(SCHEMA_V1).unwrap();
             let db = Database { conn };
             db.save_contact(&contact(1, TrustState::Verified)).unwrap();
-            db.insert_message(&msg(1, ContactId(1), 10, "เก่า")).unwrap();
+            insert_old_message(&db, "เก่า");
         }
         let db = Database::open_with_key(&t.path(), &key).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(db.conversation(ContactId(1)).unwrap()[0].body, "เก่า");
         assert!(db.outbox_files().unwrap().is_empty());
+    }
+
+    /// A message as builds before schema 3 wrote it (no `auto` column).
+    fn insert_old_message(db: &Database, body: &str) {
+        db.conn
+            .execute(
+                "INSERT INTO messages (id, peer_id, outgoing, body, created_at, status)
+                 VALUES (?1, 1, 0, ?2, 10, 2)",
+                params![[1u8; 16].as_slice(), body],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_version_2_database_upgrades_to_3_and_its_messages_are_not_auto_replies() {
+        let t = TempDb::new("upgrade-3");
+        let key = [4; KEY_LEN];
+        {
+            std::fs::create_dir_all(t.path().parent().unwrap()).unwrap();
+            let conn = Connection::open(t.path()).unwrap();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+                .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            let db = Database { conn };
+            db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+            insert_old_message(&db, "ก่อนรุ่น 3");
+        }
+        let db = Database::open_with_key(&t.path(), &key).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        let m = &db.conversation(ContactId(1)).unwrap()[0];
+        assert_eq!(m.body, "ก่อนรุ่น 3");
+        assert!(!m.auto);
+
+        // And the mark is kept from now on.
+        let reply = StoredMessage {
+            auto: true,
+            ..msg(2, ContactId(1), 20, "ไม่อยู่")
+        };
+        db.insert_message(&reply).unwrap();
+        assert!(db.conversation(ContactId(1)).unwrap()[1].auto);
+        assert!(db.search_messages("ไม่อยู่", None, 5).unwrap()[0].auto);
     }
 
     #[test]

@@ -560,3 +560,17 @@ fn one_file_to_two_online_and_one_offline_person() {
     let got = p1.received(SEC * 10);
     assert_eq!(std::fs::read(&got[0]).unwrap(), data(200_000, 7));
 }
+
+#[test]
+fn files_get_no_away_auto_reply() {
+    let (a, b, b_at_a, _) = pair();
+    b.m.set_auto_reply(Some("ไม่อยู่".into()));
+    let f = a.file("แผน.pdf", &data(10_000, 2));
+    a.m.send_files(b_at_a, &[f]).unwrap();
+    b.offered();
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::AutoReplied(_)))
+            .is_none()
+    );
+    assert!(a.m.conversation(b_at_a).unwrap().is_empty());
+}

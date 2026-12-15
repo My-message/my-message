@@ -57,7 +57,15 @@ pub mod keys {
     pub const LOCK_IDLE: &str = "ui.lock_idle";
     pub const INTERFACE: &str = "net.interface";
     pub const TARGETS: &str = "net.targets";
+    pub const AWAY: &str = "away.on";
+    pub const AWAY_REPLY: &str = "away.reply_on";
+    pub const AWAY_MESSAGE: &str = "away.message";
 }
+
+/// The auto-reply until the person writes their own.
+pub const DEFAULT_AWAY_MESSAGE: &str = "ตอนนี้ไม่อยู่ที่เครื่อง จะตอบกลับเมื่อกลับมาครับ/ค่ะ";
+/// Longest auto-reply, in characters.
+pub const MAX_AWAY_MESSAGE: usize = 500;
 
 pub struct Core {
     pub messenger: Messenger,
@@ -106,6 +114,7 @@ impl Core {
         core.locked
             .store(core.setting(keys::PIN).is_some(), Ordering::SeqCst);
         core.apply_settings();
+        core.apply_away();
         Ok(core)
     }
 
@@ -190,6 +199,29 @@ impl Core {
         }
     }
 
+    /// Away and its auto-reply, as stored.
+    pub fn away(&self) -> (bool, bool, String) {
+        (
+            self.flag(keys::AWAY, false),
+            self.flag(keys::AWAY_REPLY, true),
+            self.setting(keys::AWAY_MESSAGE)
+                .unwrap_or_else(|| DEFAULT_AWAY_MESSAGE.into()),
+        )
+    }
+
+    /// Put the stored away state to work: the away bit in heartbeats and the
+    /// auto-reply. Separate from `apply_settings` because it starts a new
+    /// spell away (everyone gets the answer again), which those other
+    /// settings changes must not do.
+    pub fn apply_away(&self) {
+        let (away, reply_on, message) = self.away();
+        self.messenger
+            .set_auto_reply((away && reply_on).then_some(message));
+        if let Some(d) = self.dir.get() {
+            d.set_away(away);
+        }
+    }
+
     pub fn download_dir(&self) -> PathBuf {
         self.setting(keys::DOWNLOAD_DIR)
             .map(PathBuf::from)
@@ -242,6 +274,7 @@ impl Core {
             let _ = d.add_target(t);
         }
         self.share_verified(&d);
+        d.set_away(self.flag(keys::AWAY, false));
         *lock(&self.dir.0) = Some(d.clone());
         let me = self.clone();
         std::thread::spawn(move || {
