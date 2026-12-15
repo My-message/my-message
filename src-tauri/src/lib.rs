@@ -354,12 +354,40 @@ async fn send_text(app: AppHandle, contact: u64, body: String) -> Res<Value> {
     .map_err(err)?
 }
 
+/// Send the same text to several people: one result per person.
+#[tauri::command]
+async fn send_text_many(app: AppHandle, contacts: Vec<u64>, body: String) -> Res<Vec<Value>> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids: Vec<ContactId> = contacts.into_iter().map(ContactId).collect();
+        let res = c
+            .messenger
+            .send_text_to_many(&ids, &body)
+            .map_err(send_error)?;
+        Ok(res
+            .into_iter()
+            .map(|(id, r)| match r {
+                Ok(m) => json!({ "contact": id.0, "ok": true, "message": message(&m),
+                    "waiting": c.messenger.composer(id) != Composer::Enabled }),
+                Err(e) => json!({ "contact": id.0, "ok": false, "error": send_error(e) }),
+            })
+            .collect())
+    })
+    .await
+    .map_err(err)?
+}
+
 fn send_error(e: app_core::messaging::SendError) -> String {
     use app_core::messaging::SendError as E;
     match e {
         E::Offline => "อีกฝ่ายออฟไลน์อยู่ ข้อความลับส่งได้เฉพาะตอนอีกฝ่ายออนไลน์".into(),
         E::QueueFull => "มีข้อความรอส่งหาคนนี้มากเกินไป รอให้อีกฝ่ายกลับมาก่อน".into(),
         E::NotQueued => "ข้อความนี้ไม่ได้รอส่งแล้ว".into(),
+        E::TooManyRecipients => {
+            format!("ส่งได้ครั้งละไม่เกิน {} คน", app_core::messaging::MAX_RECIPIENTS)
+        }
+        E::UnknownContact => "ไม่พบคนนี้ในรายชื่อ".into(),
         E::KeyChanged => "กุญแจของคนนี้เปลี่ยน ต้องตัดสินใจก่อนส่ง".into(),
         E::TooLong => "ข้อความยาวเกินไป".into(),
         E::SecretUnsupported => "แอปของอีกฝ่ายยังไม่รองรับข้อความลับ".into(),
@@ -450,6 +478,39 @@ async fn send_files(app: AppHandle, contact: u64, paths: Vec<String>) -> Res<Str
             .send_files(ContactId(contact), &paths)
             .map(|id| id.to_hex())
             .map_err(send_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Offer the same files to several people: one result per person.
+#[tauri::command]
+async fn send_files_many(
+    app: AppHandle,
+    contacts: Vec<u64>,
+    paths: Vec<String>,
+) -> Res<Vec<Value>> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    if paths.is_empty() {
+        return Err("ไม่มีไฟล์".into());
+    }
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids: Vec<ContactId> = contacts.into_iter().map(ContactId).collect();
+        let res = c
+            .messenger
+            .send_files_to_many(&ids, &paths)
+            .map_err(send_error)?;
+        let outbox: Vec<[u8; 16]> = c.messenger.outbox().iter().map(|f| f.id).collect();
+        Ok(res
+            .into_iter()
+            .map(|(id, r)| match r {
+                Ok(t) => json!({ "contact": id.0, "ok": true, "id": t.to_hex(),
+                    "waiting": outbox.contains(&t.0) }),
+                Err(e) => json!({ "contact": id.0, "ok": false, "error": send_error(e) }),
+            })
+            .collect())
     })
     .await
     .map_err(err)?
@@ -1060,6 +1121,8 @@ pub fn run() {
             contacts,
             conversation,
             send_text,
+            send_text_many,
+            send_files_many,
             cancel_message,
             retry_message,
             cancel_outbox_file,

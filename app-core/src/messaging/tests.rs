@@ -731,3 +731,118 @@ fn sending_again_after_a_lost_ack_shows_the_message_once() {
     assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
     assert_eq!(bodies_from(&b, a_at_b), ["ครั้งเดียว"]);
 }
+
+#[test]
+fn a_contact_that_never_answers_does_not_hold_up_the_others() {
+    let a = node("a");
+    // A listener that accepts connections but never says a word: a
+    // handshake with it waits for the full timeout.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ghost = Identity::generate().unwrap().public();
+    a.dir.set(ghost, silent.local_addr().unwrap(), "Ghost");
+    let ghost_at_a = a.m.peer_seen(ghost, "Ghost");
+    let b = node("b");
+    let b_at_a = a.sees(&b, "Somying");
+    assert!(
+        ghost_at_a.0 < b_at_a.0,
+        "the ghost comes first in the queue"
+    );
+    let a_at_b = b.sees(&a, "Somchai");
+
+    a.m.send_text(ghost_at_a, "ไม่มีใครตอบ").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    let m = a.m.send_text(b_at_a, "ถึงก่อน").unwrap();
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    assert!(start.elapsed() < SEC * 2, "took {:?}", start.elapsed());
+    assert_eq!(bodies_from(&b, a_at_b), ["ถึงก่อน"]);
+    drop(silent);
+}
+
+// ----- sending to several people (multi-recipient-send) ---------------------
+
+/// `a` plus `n` others who all see each other; returns each other's id at
+/// `a` and `a`'s id at them.
+pub(super) fn crowd(n: usize) -> (Node, Vec<(Node, ContactId, ContactId)>) {
+    let a = node("a");
+    let others = (0..n)
+        .map(|i| {
+            let o = node(&format!("p{i}"));
+            let at_a = a.sees(&o, &format!("คน{i}"));
+            let a_at = o.sees(&a, "Somchai");
+            (o, at_a, a_at)
+        })
+        .collect();
+    a.drain();
+    (a, others)
+}
+
+#[test]
+fn one_message_to_three_people_lands_in_each_chat_separately() {
+    let (a, others) = crowd(3);
+    let ids: Vec<_> = others.iter().map(|(_, at_a, _)| *at_a).collect();
+    let res = a.m.send_text_to_many(&ids, "ประชุมย้ายไปห้อง 3").unwrap();
+    assert_eq!(res.len(), 3);
+    let sent: Vec<_> = res.into_iter().map(|(_, r)| r.unwrap()).collect();
+    let mut unique: Vec<_> = sent.iter().map(|m| m.id).collect();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        3,
+        "each person gets a message id of their own"
+    );
+    for ((o, at_a, a_at), m) in others.iter().zip(&sent) {
+        assert_eq!(m.contact, *at_a);
+        assert!(until_status(&a, *at_a, m.id, MessageStatus::Delivered));
+        assert_eq!(bodies_from(o, *a_at), ["ประชุมย้ายไปห้อง 3"]);
+        assert_eq!(bodies_from(&a, *at_a), ["ประชุมย้ายไปห้อง 3"]);
+    }
+    // Repeats are sent once; too many recipients and too long are refused.
+    let twice = a.m.send_text_to_many(&[ids[0], ids[0]], "ครั้งเดียว").unwrap();
+    assert_eq!(twice.len(), 1);
+    let many: Vec<_> = (0..=MAX_RECIPIENTS as u64).map(ContactId).collect();
+    assert!(matches!(
+        a.m.send_text_to_many(&many, "x"),
+        Err(SendError::TooManyRecipients)
+    ));
+    let long = "ก".repeat(MAX_BODY_BYTES);
+    assert!(matches!(
+        a.m.send_text_to_many(&ids, &long),
+        Err(SendError::TooLong)
+    ));
+}
+
+#[test]
+fn a_full_queue_for_one_person_does_not_stop_the_others() {
+    let (a, others) = crowd(3);
+    let (full, full_at_a, _) = &others[0];
+    a.dir.remove(&full.key);
+    a.m.presence_changed(&full.key);
+    for i in 0..MAX_QUEUED {
+        a.m.send_text(*full_at_a, &format!("{i}")).unwrap();
+    }
+    let ids: Vec<_> = others.iter().map(|(_, at_a, _)| *at_a).collect();
+    let res = a.m.send_text_to_many(&ids, "ทุกคน").unwrap();
+    assert!(matches!(res[0], (id, Err(SendError::QueueFull)) if id == *full_at_a));
+    for ((o, at_a, a_at), (_, r)) in others.iter().zip(&res).skip(1) {
+        let m = r.as_ref().unwrap();
+        assert!(until_status(&a, *at_a, m.id, MessageStatus::Delivered));
+        assert_eq!(bodies_from(o, *a_at), ["ทุกคน"]);
+    }
+}
+
+#[test]
+fn twenty_people_get_one_message_each_within_ten_seconds() {
+    let (a, others) = crowd(20);
+    let ids: Vec<_> = others.iter().map(|(_, at_a, _)| *at_a).collect();
+    let start = Instant::now();
+    let res = a.m.send_text_to_many(&ids, "ถึงทุกคน").unwrap();
+    for ((_, at_a, _), (_, r)) in others.iter().zip(&res) {
+        let m = r.as_ref().unwrap();
+        assert!(until_status(&a, *at_a, m.id, MessageStatus::Delivered));
+    }
+    assert!(start.elapsed() < SEC * 10, "took {:?}", start.elapsed());
+    for (o, _, a_at) in &others {
+        assert_eq!(bodies_from(o, *a_at), ["ถึงทุกคน"], "exactly once");
+    }
+}

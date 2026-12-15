@@ -8,12 +8,25 @@
     selected,
     dropTarget = null,
     pick,
+    picked = [],
+    picking = false,
+    toggle = () => {},
   }: {
     contacts: Contact[];
     selected: number | null;
     dropTarget?: number | null;
     pick: (id: number) => void;
+    /** People chosen for a message to several people. */
+    picked?: number[];
+    /** Choosing people: a click toggles instead of opening the chat. */
+    picking?: boolean;
+    toggle?: (id: number) => void;
   } = $props();
+
+  function click(e: MouseEvent, id: number) {
+    if (picking || e.ctrlKey || e.metaKey) toggle(id);
+    else pick(id);
+  }
 </script>
 
 <ul class="list" aria-label="รายชื่อ">
@@ -23,10 +36,15 @@
         class="row"
         class:sel={c.id === selected}
         class:drop={c.id === dropTarget}
+        class:picked={picked.includes(c.id)}
         data-drop-contact={c.id}
-        aria-current={c.id === selected ? "true" : undefined}
-        onclick={() => pick(c.id)}
+        aria-current={!picking && c.id === selected ? "true" : undefined}
+        aria-pressed={picking ? picked.includes(c.id) : undefined}
+        onclick={(e) => click(e, c.id)}
       >
+        {#if picking}
+          <span class="check" aria-hidden="true">{picked.includes(c.id) ? "✓" : ""}</span>
+        {/if}
         <Avatar name={c.name} avatar={c.avatar} kp={c.keyprint} state={c.state} size={36} />
         <span class="text">
           <span class="name">{c.name}</span>
@@ -85,6 +103,26 @@
     background: var(--raised);
   }
   .row.drop {
+    border-color: var(--accent);
+  }
+  .row.picked {
+    background: rgba(61, 214, 181, 0.12);
+    border-color: rgba(61, 214, 181, 0.45);
+  }
+  .check {
+    width: 18px;
+    height: 18px;
+    flex: none;
+    border-radius: 5px;
+    border: 1.5px solid var(--soft);
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--bg);
+  }
+  .picked .check {
+    background: var(--accent);
     border-color: var(--accent);
   }
   .text {

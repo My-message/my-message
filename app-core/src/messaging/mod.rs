@@ -42,10 +42,10 @@ use crate::profile::{
 };
 use crate::transfer::{DataMsg, TransferId, TransferStatus};
 use crate::trust::{Contact, ContactId, HandshakeCheck, Observation, TrustBook, TrustState};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -60,6 +60,16 @@ const PUMP_EVERY: Duration = Duration::from_secs(30);
 
 /// Most messages that may wait for one contact.
 pub const MAX_QUEUED: u32 = 200;
+
+/// Most people one message or file offer may be sent to at once.
+pub const MAX_RECIPIENTS: usize = 100;
+
+/// The outcome of a send to several people, one entry per person.
+pub type PerRecipient<T> = Vec<(ContactId, Result<T, SendError>)>;
+
+/// How long shutdown waits for queue workers still connecting. A worker
+/// stuck in a connect gives up by itself once `stop` is set.
+const WORKERS_GRACE: Duration = Duration::from_secs(3);
 
 /// Where peers are right now. Discovery is the real one; tests and manually
 /// added peers use [`MapDirectory`].
@@ -247,6 +257,8 @@ pub enum SendError {
     QueueFull,
     #[error("the message is no longer waiting to be sent")]
     NotQueued,
+    #[error("too many recipients")]
+    TooManyRecipients,
     #[error(transparent)]
     Channel(#[from] ChannelError),
     #[error(transparent)]
@@ -301,6 +313,10 @@ struct Inner {
     auto_accept: Mutex<Option<PathBuf>>,
     /// Wakes the queue pump.
     wake: Mutex<Sender<()>>,
+    /// Contacts whose queue a worker thread is sending right now.
+    flushing: Mutex<HashSet<ContactId>>,
+    /// Queue worker threads still running.
+    workers: AtomicUsize,
     #[cfg(test)]
     hook: Mutex<Option<files::Hook>>,
 }
@@ -364,6 +380,8 @@ impl Messenger {
             transfers: Mutex::new(HashMap::new()),
             auto_accept: Mutex::new(None),
             wake: Mutex::new(wake_tx),
+            flushing: Mutex::new(HashSet::new()),
+            workers: AtomicUsize::new(0),
             #[cfg(test)]
             hook: Mutex::new(None),
         });
@@ -612,6 +630,36 @@ impl Messenger {
         if body.len() > MAX_BODY_BYTES {
             return Err(SendError::TooLong);
         }
+        let msg = self.queue_text(to, body)?;
+        self.inner.wake();
+        Ok(msg)
+    }
+
+    /// Send the same text to each of `to`, as a separate message in each
+    /// person's own chat (with its own id and status). One person's failure
+    /// does not stop the others; the result says how it went for each.
+    pub fn send_text_to_many(
+        &self,
+        to: &[ContactId],
+        body: &str,
+    ) -> Result<PerRecipient<StoredMessage>, SendError> {
+        if body.len() > MAX_BODY_BYTES {
+            return Err(SendError::TooLong);
+        }
+        let to = distinct(to);
+        if to.len() > MAX_RECIPIENTS {
+            return Err(SendError::TooManyRecipients);
+        }
+        let out = to
+            .into_iter()
+            .map(|id| (id, self.queue_text(id, body)))
+            .collect();
+        self.inner.wake();
+        Ok(out)
+    }
+
+    /// Store `body` for `to` as a queued message (the pump sends it).
+    fn queue_text(&self, to: ContactId, body: &str) -> Result<StoredMessage, SendError> {
         if lock(&self.inner.book).get(to).is_none() {
             return Err(SendError::UnknownContact);
         }
@@ -631,7 +679,6 @@ impl Messenger {
             }
             db.insert_message(&msg)?;
         }
-        self.inner.wake();
         Ok(msg)
     }
 
@@ -654,8 +701,7 @@ impl Messenger {
 
     /// Messages and file offers waiting for `id`.
     pub fn pending(&self, id: ContactId) -> u32 {
-        let db = lock(&self.inner.db);
-        db.queued_count(id).unwrap_or(0) + db.waiting_files_count(id).unwrap_or(0)
+        self.inner.waiting_for(id)
     }
 
     /// Messages and file offers waiting for anyone.
@@ -781,6 +827,10 @@ impl Messenger {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        let end = Instant::now() + WORKERS_GRACE;
+        while self.inner.workers.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+            std::thread::sleep(POLL);
+        }
     }
 }
 
@@ -828,23 +878,66 @@ impl Inner {
             if self.stop.load(Ordering::SeqCst) {
                 return;
             }
-            self.flush(id);
+            self.spawn_flush(id);
         }
     }
 
+    /// Send `id`'s queue on a thread of its own, so a contact that is slow
+    /// to connect never holds up the others. One thread per contact keeps
+    /// that contact's messages in order.
+    fn spawn_flush(self: &Arc<Self>, id: ContactId) {
+        if !lock(&self.flushing).insert(id) {
+            return; // already being sent; that worker looks again before it ends
+        }
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        let inner = self.clone();
+        let started = std::thread::Builder::new()
+            .name("mymsg-queue".into())
+            .spawn(move || {
+                inner.flush_until_empty(id);
+                inner.workers.fetch_sub(1, Ordering::SeqCst);
+            });
+        if started.is_err() {
+            lock(&self.flushing).remove(&id);
+            self.workers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Flush `id`, and again while more was queued during the flush (a wake
+    /// for a contact being flushed is skipped by `spawn_flush`).
+    fn flush_until_empty(self: &Arc<Self>, id: ContactId) {
+        loop {
+            let finished = self.flush(id);
+            lock(&self.flushing).remove(&id);
+            if !finished || self.stop.load(Ordering::SeqCst) || self.waiting_for(id) == 0 {
+                return;
+            }
+            if !lock(&self.flushing).insert(id) {
+                return; // another worker took over
+            }
+        }
+    }
+
+    /// Messages and file offers waiting for `id`.
+    fn waiting_for(&self, id: ContactId) -> u32 {
+        let db = lock(&self.db);
+        db.queued_count(id).unwrap_or(0) + db.waiting_files_count(id).unwrap_or(0)
+    }
+
     /// Send `id`'s queued messages in order, stopping at the first failure so
-    /// a later message never overtakes an earlier one.
-    fn flush(self: &Arc<Self>, id: ContactId) {
+    /// a later message never overtakes an earlier one. True when everything
+    /// that was waiting went out (or was given up as undeliverable).
+    fn flush(self: &Arc<Self>, id: ContactId) -> bool {
         let Some(c) = lock(&self.book).get(id).cloned() else {
-            return;
+            return false;
         };
         if !c.can_send() || self.dir.address(&c.key).is_none() {
-            return;
+            return false;
         }
         let queue = lock(&self.db).queued_messages(id).unwrap_or_default();
         for m in queue {
             if self.stop.load(Ordering::SeqCst) {
-                return;
+                return false;
             }
             // Cancelled meanwhile: skip it.
             let claimed = lock(&self.db)
@@ -867,11 +960,11 @@ impl Inner {
                 if back {
                     self.status(&m, MessageStatus::Queued);
                 }
-                return;
+                return false;
             }
         }
         // Files after the messages: those often say what the file is.
-        self.flush_files(&c);
+        self.flush_files(&c)
     }
 
     fn save(&self, id: ContactId) {
@@ -1283,6 +1376,12 @@ impl Inner {
         }
         self.register_with(ch, Wire::decode(&first).ok());
     }
+}
+
+/// `ids` without repeats, first occurrence kept.
+pub(super) fn distinct(ids: &[ContactId]) -> Vec<ContactId> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
 /// Runs the queue pump when woken, and every [`PUMP_EVERY`] regardless.

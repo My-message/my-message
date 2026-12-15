@@ -175,6 +175,48 @@ impl Messenger {
         self.inner.queue_files(to, sources)
     }
 
+    /// Offer the same files and folders to each of `to`. Every file is
+    /// hashed once, however many people get it. Each person gets an offer of
+    /// their own (accepted, paused or declined on its own); people who are
+    /// not reachable now get it through the outbox, as with `send_files`.
+    pub fn send_files_to_many(
+        &self,
+        to: &[ContactId],
+        sources: &[PathBuf],
+    ) -> Result<PerRecipient<TransferId>, SendError> {
+        let to = distinct(to);
+        if to.len() > MAX_RECIPIENTS {
+            return Err(SendError::TooManyRecipients);
+        }
+        let mut built: Option<(Vec<ManifestEntry>, Vec<PathBuf>)> = None;
+        let mut out = Vec::with_capacity(to.len());
+        // Reachable people first: an unreachable one may take a while.
+        let mut order = to;
+        order.sort_by_key(|id| self.inner.sendable(*id).is_err());
+        for id in order {
+            let Some(c) = lock(&self.inner.book).get(id).cloned() else {
+                out.push((id, Err(SendError::UnknownContact)));
+                continue;
+            };
+            let waiting = lock(&self.inner.db).waiting_files_count(id)? > 0;
+            if !waiting && self.inner.sendable(id).is_ok() {
+                if built.is_none() {
+                    built = Some(manifest::build(sources)?);
+                }
+                let (entries, files) = built.clone().expect("built above");
+                match self.inner.offer_built(&c, entries, files) {
+                    Err(SendError::Offline | SendError::Channel(_)) => {}
+                    r => {
+                        out.push((id, r));
+                        continue;
+                    }
+                }
+            }
+            out.push((id, self.inner.queue_files(id, sources)));
+        }
+        Ok(out)
+    }
+
     /// File offers waiting in the outbox (waiting or failed), oldest first.
     pub fn outbox(&self) -> Vec<crate::db::OutboxFile> {
         lock(&self.inner.db).outbox_files().unwrap_or_default()
@@ -277,6 +319,16 @@ impl Inner {
         sources: &[PathBuf],
     ) -> Result<TransferId, SendError> {
         let (entries, files) = manifest::build(sources)?;
+        self.offer_built(c, entries, files)
+    }
+
+    /// Send an offer for a manifest that was already built (and hashed).
+    pub(super) fn offer_built(
+        self: &Arc<Self>,
+        c: &Contact,
+        entries: Vec<ManifestEntry>,
+        files: Vec<PathBuf>,
+    ) -> Result<TransferId, SendError> {
         let id = TransferId::random();
         let t = Transfer {
             contact: c.id,
@@ -336,7 +388,7 @@ impl Inner {
 
     /// Offer `c`'s waiting files in order. A file that changed or vanished
     /// fails that entry only; a delivery failure stops until the next pass.
-    pub(super) fn flush_files(self: &Arc<Self>, c: &Contact) {
+    pub(super) fn flush_files(self: &Arc<Self>, c: &Contact) -> bool {
         use crate::db::OutboxStatus;
         let waiting: Vec<_> = lock(&self.db)
             .outbox_files()
@@ -346,7 +398,7 @@ impl Inner {
             .collect();
         for f in waiting {
             if self.stop.load(Ordering::SeqCst) {
-                return;
+                return false;
             }
             if !f.files.iter().all(unchanged) {
                 let _ = lock(&self.db).set_outbox_status(f.id, OutboxStatus::SourceGone);
@@ -364,9 +416,10 @@ impl Inner {
                     let _ = lock(&self.db).set_outbox_status(f.id, OutboxStatus::SourceGone);
                     self.emit(UiEvent::OutboxChanged(c.id));
                 }
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
+        true
     }
 
     fn status_changed(&self, id: TransferId) {

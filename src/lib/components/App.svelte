@@ -4,6 +4,7 @@
   import Chat from "./Chat.svelte";
   import ContactList from "./ContactList.svelte";
   import Modal from "./Modal.svelte";
+  import MultiSend from "./MultiSend.svelte";
   import Palette, { type Command } from "./Palette.svelte";
   import Radar from "./Radar.svelte";
   import Settings from "./Settings.svelte";
@@ -20,7 +21,11 @@
   /** Secrets received this session, per contact (never stored). */
   let secrets = $state<Record<number, Message[]>>({});
   let transfers = $state<Transfer[]>([]);
-  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings">("");
+  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi">("");
+  /** People chosen for a message to several people. */
+  let picked = $state<number[]>([]);
+  /** Choosing mode: a click on a person toggles instead of opening the chat. */
+  let picking = $state(false);
   let verifyId = $state<number | null>(null);
   let dropTarget = $state<number | null>(null);
   let toast = $state("");
@@ -31,6 +36,9 @@
     current
       ? [...messages, ...(secrets[current.id] ?? [])].sort((a, b) => a.created_at - b.created_at)
       : [],
+  );
+  const pickedContacts = $derived(
+    picked.map((id) => contacts.find((c) => c.id === id)).filter((c): c is Contact => !!c),
   );
   const online = $derived(contacts.filter((c) => c.presence === "online").length);
   const offers = $derived(transfers.filter((t) => !t.outgoing && t.status === "offered").length);
@@ -57,6 +65,15 @@
   function markRead() {
     if (selected !== null && document.hasFocus())
       call("mark_read", { contact: selected }).then(loadContacts).catch(() => {});
+  }
+
+  function toggle(id: number) {
+    picked = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
+  }
+
+  function stopPicking() {
+    picked = [];
+    picking = false;
   }
 
   function pick(id: number) {
@@ -149,6 +166,8 @@
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         modal = modal === "palette" ? "" : "palette";
+      } else if (e.key === "Escape" && !modal && (picking || picked.length)) {
+        stopPicking();
       }
     };
     addEventListener("keydown", k);
@@ -187,7 +206,8 @@
         const c = contacts.find((c) => c.id === id);
         if (p.type === "drop") {
           dropTarget = null;
-          if (c) sendFiles(c.id, p.paths);
+          if (c && picked.includes(c.id) && picked.length > 1) sendFilesMany(picked, p.paths);
+          else if (c) sendFiles(c.id, p.paths);
           else if (p.paths.length) say("ปล่อยไฟล์บนคนในเรดาร์ รายชื่อ หรือห้องแชท");
         } else {
           dropTarget = c ? c.id : null;
@@ -211,6 +231,35 @@
     } catch (e) {
       say(why(e));
     }
+  }
+
+  async function sendFilesMany(ids: number[], paths: string[]) {
+    if (!paths.length) return;
+    try {
+      const res = await call<{ contact: number; ok: boolean; waiting?: boolean; error?: string }[]>("send_files_many", {
+        contacts: ids,
+        paths,
+      });
+      const failed = res.filter((r) => !r.ok);
+      const waiting = res.filter((r) => r.ok && r.waiting).length;
+      say(
+        `ส่งคำขอส่งไฟล์ถึง ${res.length - failed.length} คน` +
+          (waiting ? ` · ${waiting} คนรอส่งเมื่อกลับมาออนไลน์` : "") +
+          (failed.length ? ` · ส่งไม่ได้: ${failed.map((r) => `${contacts.find((c) => c.id === r.contact)?.name} (${r.error})`).join(", ")}` : ""),
+      );
+      loadTransfers();
+      loadContacts();
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  function multiSent(sentMessages: Message[], summary: string) {
+    const mine = sentMessages.filter((m) => m.contact === selected);
+    if (mine.length) messages = [...messages, ...mine];
+    say(summary);
+    loadContacts();
+    loadTransfers();
   }
 
   async function attach() {
@@ -284,6 +333,7 @@
     { label: "ส่งไฟล์ให้คนที่เปิดแชทอยู่", run: attach },
     { label: "ส่งโฟลเดอร์ให้คนที่เปิดแชทอยู่", run: async () => selected !== null && sendFiles(selected, await pickFiles(true)) },
     { label: "ศูนย์ส่งไฟล์", run: () => (modal = "transfers") },
+    { label: "ส่งถึงหลายคน", run: () => (picking = true) },
     { label: "ยืนยันตัวตนคนที่เปิดแชทอยู่", run: () => selected !== null && openVerify(selected) },
     { label: "แสดงลายนิ้วมือของฉัน", run: () => (modal = "settings") },
     { label: "ตั้งค่า", run: () => (modal = "settings") },
@@ -323,9 +373,21 @@
   </header>
 
   <aside aria-label="คนในวง LAN">
-    <Radar {contacts} {selected} {dropTarget} {pick} />
-    <h2 class="sec">ทุกคน <span class="muted">{contacts.length}</span></h2>
-    <ContactList {contacts} {selected} {dropTarget} {pick} />
+    <Radar {contacts} {selected} {dropTarget} {pick} {picked} {picking} {toggle} />
+    <!-- One row of fixed height, so choosing never moves the list under the pointer. -->
+    {#if picking || picked.length}
+      <div class="sechead pickbar" role="region" aria-label="เลือกหลายคน">
+        <span aria-live="polite">เลือก {picked.length} คน</span>
+        <button class="btn small primary" disabled={!picked.length} onclick={() => (modal = "multi")}>เขียนข้อความ</button>
+        <button class="btn small" onclick={stopPicking}>ยกเลิก</button>
+      </div>
+    {:else}
+      <div class="sechead">
+        <h2 class="sec">ทุกคน <span class="muted">{contacts.length}</span></h2>
+        <button class="btn small multi" onclick={() => (picking = true)} title="หรือ Ctrl+คลิกที่คน">ส่งถึงหลายคน</button>
+      </div>
+    {/if}
+    <ContactList {contacts} {selected} {dropTarget} {pick} {picked} {picking} {toggle} />
   </aside>
 
   <main class="main">
@@ -368,6 +430,19 @@
 {:else if modal === "transfers"}
   <Modal label="ศูนย์ส่งไฟล์" close={() => (modal = "")} width="640px">
     <Transfers {transfers} {contacts} verify={openVerify} close={() => (modal = "")} />
+  </Modal>
+{:else if modal === "multi"}
+  <Modal label="ส่งถึงหลายคน" close={() => (modal = "")} width="620px">
+    <MultiSend
+      recipients={pickedContacts}
+      remove={toggle}
+      keepOnly={(ids) => (picked = ids)}
+      sent={multiSent}
+      close={() => {
+        modal = "";
+        if (!picked.length) stopPicking();
+      }}
+    />
   </Modal>
 {:else if modal === "settings"}
   <Modal label="ตั้งค่า" close={() => (modal = "")} width="920px">
@@ -475,6 +550,36 @@
     gap: 10px;
     border-right: 1px solid var(--line);
     background: var(--panel);
+  }
+  .sechead {
+    box-sizing: border-box;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+  }
+  .sechead .sec {
+    margin: 0 10px;
+  }
+  .sechead .multi {
+    min-height: 28px;
+    margin-right: 4px;
+  }
+  .pickbar {
+    position: sticky;
+    top: -18px;
+    z-index: 1;
+    padding: 0 6px 0 10px;
+    border-color: rgba(61, 214, 181, 0.45);
+    background: #10231f;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .pickbar span {
+    flex: 1;
   }
   .sec {
     margin: 8px 10px 0;

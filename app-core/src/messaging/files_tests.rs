@@ -510,3 +510,46 @@ fn a_waiting_file_expires_and_a_cancelled_one_is_never_offered() {
             .is_none()
     );
 }
+
+// ----- files to several people (multi-recipient-send) -----------------------
+
+#[test]
+fn one_file_to_two_online_and_one_offline_person() {
+    let (a, others) = super::tests::crowd(3);
+    let (off, off_at_a, _) = &others[2];
+    offline(&a, off);
+    let f = a.file("แผนงาน.pdf", &data(200_000, 7));
+    let ids: Vec<_> = others.iter().map(|(_, at_a, _)| *at_a).collect();
+    let res = a.m.send_files_to_many(&ids, &[f]).unwrap();
+    assert_eq!(res.len(), 3);
+    assert!(res.iter().all(|(_, r)| r.is_ok()));
+
+    let mut offers = Vec::new();
+    for (o, _, a_at) in &others[..2] {
+        let t = o.offered();
+        assert_eq!((t.contact, t.name.as_str()), (*a_at, "แผนงาน.pdf"));
+        offers.push(t);
+    }
+    assert_ne!(offers[0].id, offers[1].id, "an offer each");
+    let outbox = a.m.outbox();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].contact, *off_at_a);
+    assert_eq!(
+        a.m.transfers().iter().filter(|t| t.outgoing).count(),
+        2,
+        "two real transfers, one waiting in the outbox"
+    );
+
+    // The first declines; the second still receives the file.
+    let (p0, _, _) = &others[0];
+    let (p1, _, _) = &others[1];
+    p0.m.reject_transfer(offers[0].id).unwrap();
+    assert!(a.status(
+        offers[0].id,
+        SEC * 3,
+        TransferStatus::Rejected(RejectReason::Declined)
+    ));
+    p1.m.accept_transfer(offers[1].id, &p1.inbox()).unwrap();
+    let got = p1.received(SEC * 10);
+    assert_eq!(std::fs::read(&got[0]).unwrap(), data(200_000, 7));
+}

@@ -8,13 +8,24 @@
     selected,
     dropTarget = null,
     pick,
+    picked = [],
+    picking = false,
+    toggle = () => {},
   }: {
     contacts: Contact[];
     selected: number | null;
     /** Contact a file is being dragged over. */
     dropTarget?: number | null;
     pick: (id: number) => void;
+    picked?: number[];
+    picking?: boolean;
+    toggle?: (id: number) => void;
   } = $props();
+
+  function click(e: MouseEvent, id: number) {
+    if (picking || e.ctrlKey || e.metaKey) toggle(id);
+    else pick(id);
+  }
 
   // Offline people are not on the radar: it shows who is in range now.
   const visible = $derived(contacts.filter((c) => c.presence !== "offline"));
@@ -34,11 +45,12 @@
       class="dot"
       class:sel={c.id === selected}
       class:drop={c.id === dropTarget}
+      class:picked={picked.includes(c.id)}
       data-drop-contact={c.id}
       style="left:{p.x}%;top:{p.y}%"
-      aria-label="แชทกับ {c.name} · {STATE[c.state].short}{c.unread ? ` · ยังไม่อ่าน ${c.unread}` : ''}{c.pending ? ` · รอส่ง ${c.pending}` : ''}"
-      aria-pressed={c.id === selected}
-      onclick={() => pick(c.id)}
+      aria-label="{picking ? "เลือก" : "แชทกับ"} {c.name} · {STATE[c.state].short}{c.unread ? ` · ยังไม่อ่าน ${c.unread}` : ''}{c.pending ? ` · รอส่ง ${c.pending}` : ''}"
+      aria-pressed={picking ? picked.includes(c.id) : c.id === selected}
+      onclick={(e) => click(e, c.id)}
     >
       <Avatar name={c.name} avatar={c.avatar} kp={c.keyprint} state={c.state} size={38} />
       {#if c.unread}<span class="badge" aria-hidden="true">{c.unread}</span>{/if}
@@ -90,6 +102,10 @@
   }
   .dot.sel {
     border-color: var(--text);
+  }
+  .dot.picked {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(61, 214, 181, 0.35);
   }
   .dot.drop {
     border-color: var(--accent);

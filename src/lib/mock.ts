@@ -157,6 +157,20 @@ const handlers: Record<string, (a: any) => any> = {
     step("delivered", 400);
     return m;
   },
+  send_text_many: (a) =>
+    (a.contacts as number[]).map((contact) => {
+      const c = contacts.find((c) => c.id === contact);
+      if (!c) return { contact, ok: false, error: "ไม่พบคนนี้ในรายชื่อ" };
+      const message = handlers.send_text({ contact, body: a.body });
+      return { contact, ok: true, message, waiting: c.composer !== "enabled" };
+    }),
+  send_files_many: (a) =>
+    (a.contacts as number[]).map((contact) => {
+      const c = contacts.find((c) => c.id === contact);
+      if (!c) return { contact, ok: false, error: "ไม่พบคนนี้ในรายชื่อ" };
+      const id = handlers.send_files({ contact, paths: a.paths });
+      return { contact, ok: true, id, waiting: c.composer === "offline" };
+    }),
   cancel_message: (a) => {
     for (const [k, list] of Object.entries(chats)) {
       const i = list.findIndex((m) => m.id === a.id && m.status === "queued");
