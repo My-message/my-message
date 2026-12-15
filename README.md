@@ -30,6 +30,7 @@ Older versions and release notes are on the [Releases](https://github.com/My-mes
 - **Files and folders** sent directly between devices: drop them on a person on the radar or into the chat. Transfers can be paused and resumed and are checked with a hash.
 - **Profiles** (name, department, picture) signed with the key.
 - **Chat history** kept on the device in an encrypted database (SQLCipher), with optional auto-delete and a PIN app lock.
+- **Starts at login**, hidden in the tray, so messages reach you and waiting items go out without you opening the app. Offered on first run (on by default for new installs) and switched in Settings › ความปลอดภัยและเครือข่าย.
 - **Desktop features**: Ctrl+K to find people and run commands, tray icon, a quick-reply window (Ctrl+Shift+Space), a floating dock, notifications and in-app updates.
 
 Not included yet: group chat and mobile apps. Talking to the original IP Messenger is deliberately not supported, because its protocol is not encrypted.
@@ -43,6 +44,10 @@ The installers are not code-signed yet, so the first launch shows a warning:
 - **Windows:** on the SmartScreen screen, click "More info" and then "Run anyway". When Windows Firewall asks, click **Allow** for private networks.
 - **macOS:** if macOS says the app can't be opened, right-click it and choose Open, or run `xattr -dr com.apple.quarantine /Applications/my-message.app`. Then allow Keychain access (Always Allow), Local Network and the firewall.
 - **Linux:** a key store (gnome-keyring or KWallet) must be running. On GNOME, install the AppIndicator extension to see the tray icon. A downloaded `.AppImage` is not executable yet: run `chmod +x my-message-linux-x86_64.AppImage` (or tick "Allow this file to run as a program" in its properties) before opening it. If it still won't start, install FUSE: `sudo apt install libfuse2`.
+
+### Starting at login
+
+On first run the app offers to start by itself when you log in (Windows registry `Run` entry, a macOS LaunchAgent, or `~/.config/autostart` on Linux). It then stays in the tray with no window. Turn it on or off in Settings › ความปลอดภัยและเครือข่าย › "เปิด my-message เองเมื่อเข้าสู่ระบบ"; turning it off in Task Manager › Startup apps also works, and Settings shows it. If you move a `.AppImage` file, open it once from the new place so the entry follows it.
 
 ### Updates
 

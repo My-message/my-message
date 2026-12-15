@@ -14,6 +14,8 @@
   let error = $state("");
   let photoError = $state("");
   let busy = $state(false);
+  // Queued messages only go out while the app runs, so offer this up front.
+  let autostart = $state(true);
   let nameInput: HTMLInputElement | undefined = $state();
 
   async function choose() {
@@ -45,6 +47,9 @@
         photoPath,
         removePhoto: false,
       });
+      // Never blocks the first run: the settings switch shows what the OS
+      // really has, and the person can retry there.
+      if (autostart) await call("set_autostart", { on: true }).catch(() => {});
       done(saved);
     } catch (e) {
       error = why(e);
@@ -123,6 +128,14 @@
         {/each}
       </div>
     </fieldset>
+
+    <label class="auto">
+      <input type="checkbox" bind:checked={autostart} aria-describedby="auto-desc" />
+      <span class="col2">
+        <span>เปิด my-message เองเมื่อเข้าสู่ระบบ</span>
+        <span id="auto-desc" class="muted small">แอปจะอยู่ใน tray ข้อความที่รอส่งจะถูกส่งเมื่อแอปเปิดอยู่เท่านั้น ปิดได้ในหน้าตั้งค่า</span>
+      </span>
+    </label>
 
     {#if error}<p id="nm-err" class="err" role="alert">{error}</p>{/if}
     <button class="btn primary go" type="submit" disabled={busy}>
@@ -262,6 +275,21 @@
     border: 0;
     outline: 2px solid transparent;
     outline-offset: 2px;
+  }
+  .auto {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    cursor: pointer;
+  }
+  .auto input {
+    margin-top: 3px;
+    accent-color: var(--accent);
+  }
+  .col2 {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .go {
     margin-top: auto;

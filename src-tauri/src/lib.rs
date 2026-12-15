@@ -20,6 +20,7 @@ use std::time::Instant;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
@@ -678,6 +679,28 @@ fn set_flag(s: State<'_, Shared>, key: String, on: bool) -> Res<()> {
     Ok(())
 }
 
+/// The argument the OS passes when it starts the app at login.
+const AUTOSTART_ARG: &str = "--autostart";
+
+/// Whether the OS starts the app at login. Read from the OS every time: the
+/// person can turn it off outside the app (Task Manager › Startup).
+#[tauri::command]
+fn autostart_state(app: AppHandle) -> Res<bool> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("อ่านสถานะการเปิดเองไม่ได้: {e}"))
+}
+
+/// Turns launch at login on or off and returns the state the OS now reports.
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Res<bool> {
+    core(&app.state::<Shared>())?.unlocked()?;
+    let m = app.autolaunch();
+    let done = if on { m.enable() } else { m.disable() };
+    done.map_err(|e| format!("ตั้งค่าการเปิดเองไม่ได้: {e}"))?;
+    autostart_state(app.clone())
+}
+
 #[tauri::command]
 fn set_retention(s: State<'_, Shared>, days: Option<u32>) -> Res<()> {
     let c = core(&s)?;
@@ -996,10 +1019,14 @@ fn quit_app(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
+    let mut text = format!(
+        "ยังมี {waiting} รายการรอส่ง ถ้าออกจากแอปตอนนี้ จะถูกส่งเมื่อเปิดแอปครั้งถัดไปและอีกฝ่ายออนไลน์\n\nปิดหน้าต่างแทนได้ แอปจะอยู่ใน tray และส่งต่อให้เอง"
+    );
+    if !app.autolaunch().is_enabled().unwrap_or(true) {
+        text.push_str("\n\nเปิด \"เปิด my-message เองเมื่อเข้าสู่ระบบ\" ในหน้าตั้งค่า เพื่อให้ส่งต่อหลังเปิดเครื่อง");
+    }
     app.dialog()
-        .message(format!(
-            "ยังมี {waiting} รายการรอส่ง ถ้าออกจากแอปตอนนี้ จะถูกส่งเมื่อเปิดแอปครั้งถัดไปและอีกฝ่ายออนไลน์\n\nปิดหน้าต่างแทนได้ แอปจะอยู่ใน tray และส่งต่อให้เอง"
-        ))
+        .message(text)
         .title("ออกจาก my-message?")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
@@ -1071,6 +1098,11 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(AUTOSTART_ARG)
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
@@ -1085,6 +1117,18 @@ pub fn run() {
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
             let shared: Shared = Core::boot(data_dir);
+            // Started by the OS at login: stay in the tray. Not before the
+            // profile exists, since the app cannot do anything until then.
+            let hidden = std::env::args().any(|a| a == AUTOSTART_ARG)
+                && shared.as_ref().is_ok_and(|c| c.onboarded());
+            // Rewrite the entry so it follows the app if its file moved (an
+            // AppImage, for one). Only when the person has it on.
+            let auto = app.autolaunch();
+            if auto.is_enabled().unwrap_or(false)
+                && let Err(e) = auto.enable()
+            {
+                eprintln!("autostart: {e}");
+            }
             if let Ok(c) = &shared {
                 forward_events(app.handle().clone(), c.clone());
                 if c.onboarded()
@@ -1096,7 +1140,10 @@ pub fn run() {
             app.manage(shared);
             // Windows are created only now, so the page can never call a
             // command before the core's state is managed.
-            for w in app.config().app.windows.clone() {
+            for mut w in app.config().app.windows.clone() {
+                if hidden && w.label == "main" {
+                    w.visible = false;
+                }
                 tauri::WebviewWindowBuilder::from_config(app.handle(), &w)?.build()?;
             }
             tray(app)?;
@@ -1140,6 +1187,8 @@ pub fn run() {
             settings,
             set_flag,
             set_retention,
+            autostart_state,
+            set_autostart,
             set_download_dir,
             set_interface,
             set_target,

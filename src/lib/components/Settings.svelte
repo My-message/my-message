@@ -32,10 +32,20 @@
   let backupPw = $state("");
   let target = $state("");
 
+  // Launch at login lives in the OS, not in our settings: the person can
+  // turn it off there, so read it every time.
+  let autostart = $state<boolean | null>(null);
+
   async function load() {
     try {
       s = await call<Settings>("settings");
     } catch (e) {
+      error = why(e);
+    }
+    try {
+      autostart = await call<boolean>("autostart_state");
+    } catch (e) {
+      autostart = null;
       error = why(e);
     }
   }
@@ -74,6 +84,15 @@
 
   const flag = (key: keyof Settings, on: boolean) =>
     run(() => call("set_flag", { key, on }), "บันทึกแล้ว มีผลทันที");
+
+  async function setAutostart(on: boolean) {
+    await run(
+      () => call<boolean>("set_autostart", { on }),
+      on ? "เปิดแล้ว my-message จะเปิดเองและอยู่ใน tray เมื่อเข้าสู่ระบบ" : "ปิดแล้ว",
+    );
+    // A refusal leaves the switch where the OS says it is.
+    if (error) await load();
+  }
 
   const TOGGLES: { key: keyof Settings; label: string; desc: string }[] = [
     { key: "avatars_verified_only", label: "แสดงรูปเฉพาะคนที่ยืนยันแล้ว", desc: "คนที่ยังไม่ยืนยันจะแสดงเป็นตัวอักษรย่อแทนรูป" },
@@ -141,6 +160,14 @@
       </div>
     {:else if section === 1 && s}
       <div class="card toggles">
+        <div class="tg">
+          <div class="grow col2">
+            <span class="tl" id="tl-auto">เปิด my-message เองเมื่อเข้าสู่ระบบ</span>
+            <span class="muted small" id="td-auto">แอปจะอยู่ใน tray ข้อความรอส่งจะถูกส่งเมื่อแอปเปิดอยู่เท่านั้น</span>
+          </div>
+          <button role="switch" aria-checked={autostart === true} aria-labelledby="tl-auto" aria-describedby="td-auto" class="sw" class:on={autostart === true}
+            disabled={autostart === null} onclick={() => setAutostart(!autostart)}><span></span></button>
+        </div>
         {#each TOGGLES as t (t.key)}
           {@const on = Boolean(s[t.key])}
           <div class="tg">

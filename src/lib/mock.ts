@@ -124,6 +124,7 @@ const settings = {
 
 let locked = false;
 let pin: string | null = null;
+let autostart = false;
 
 const handlers: Record<string, (a: any) => any> = {
   // In the browser the "path" is already an object URL from <input type=file>.
@@ -247,6 +248,13 @@ const handlers: Record<string, (a: any) => any> = {
   settings: () => ({ ...settings, has_pin: pin !== null }),
   set_flag: (a) => {
     (settings as any)[a.key] = a.on;
+  },
+  autostart_state: () => autostart,
+  // localStorage "mock.autostartFail" = "1" plays the OS refusing.
+  set_autostart: (a) => {
+    if (localStorage.getItem("mock.autostartFail") === "1") throw "ตั้งค่าการเปิดเองไม่ได้: Access is denied. (os error 5)";
+    autostart = a.on;
+    return autostart;
   },
   set_retention: (a) => {
     settings.retention_days = a.days;
