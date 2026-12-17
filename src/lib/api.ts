@@ -28,6 +28,8 @@ export interface Contact {
   old_fingerprint: string | null;
   host: string | null;
   unread: number;
+  /** Notifications from this person are off until then (ms), or for good. */
+  muted_until?: number | "forever" | null;
   /** Messages and file offers waiting to be sent to this person. */
   pending: number;
   last_at: number;

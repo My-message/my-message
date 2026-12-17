@@ -3,6 +3,8 @@
   import { call, type Contact, type Message, type SearchHit, type Transfer } from "../api";
   import { markParts, searchQuery, size, STATE, time, transferLine } from "../util";
   import Avatar from "./Avatar.svelte";
+  import Menu from "./Menu.svelte";
+  import { HOUR, isQuiet, untilText } from "../quiet";
   import SecretCard from "./SecretCard.svelte";
 
   let {
@@ -13,6 +15,7 @@
     send,
     react,
     change,
+    mute,
     typing = false,
     sendSecret,
     attach,
@@ -37,6 +40,8 @@
     react: (id: string, emoji: string | null) => Promise<string | null>;
     /** Edit one of our messages (`null` unsends it). */
     change: (id: string, body: string | null) => Promise<string | null>;
+    /** Mute this person until a time, for good, or (both empty) unmute. */
+    mute: (until: number | null, forever?: boolean) => Promise<string | null>;
     /** The contact is typing to us right now. */
     typing?: boolean;
     sendSecret: (text: string) => Promise<string | null>;
@@ -201,6 +206,14 @@
     return () => clearInterval(t);
   });
   let editing = $state<Message | null>(null);
+  // Muting this person: their banners stop, nothing else changes.
+  let bellMenu = $state(false);
+  const muted = $derived(isQuiet(contact.muted_until, now));
+  async function setMute(until: number | null, forever = false) {
+    const r = await mute(until, forever);
+    if (r) error = r;
+    now = Date.now();
+  }
   let confirming = $state<string | null>(null);
   /** What was being typed before "แก้ไข", given back afterwards. */
   let kept = "";
@@ -479,6 +492,30 @@
       {/if}
       <span class="sr" role="status">{typing ? `${contact.name} กำลังพิมพ์` : ""}</span>
     </div>
+    <span class="anchor">
+      <button
+        type="button"
+        class="icon bell"
+        class:on={muted}
+        aria-haspopup="menu"
+        aria-expanded={bellMenu}
+        aria-label="การแจ้งเตือนของ {contact.name}: {muted ? `ปิดเสียง${untilText(contact.muted_until ?? null, 'จนกว่าจะเปิดเอง', now)}` : 'เปิดอยู่'}"
+        title={muted ? `ปิดเสียง${untilText(contact.muted_until ?? null, "จนกว่าจะเปิดเอง", now)}` : "ปิดเสียงคนนี้"}
+        onclick={() => (bellMenu = !bellMenu)}>{muted ? "🔕" : "🔔"}</button>
+      {#if bellMenu}
+        <Menu
+          label="การแจ้งเตือนของ {contact.name}"
+          align="right"
+          close={() => (bellMenu = false)}
+          items={muted
+            ? [{ label: "เปิดการแจ้งเตือน", run: () => setMute(null) }]
+            : [
+                { label: "ปิดเสียง 1 ชั่วโมง", run: () => setMute(Date.now() + HOUR) },
+                { label: "ปิดเสียง 8 ชั่วโมง", run: () => setMute(Date.now() + 8 * HOUR) },
+                { label: "ปิดเสียงจนกว่าจะเปิดเอง", run: () => setMute(null, true) },
+              ]} />
+      {/if}
+    </span>
     <span class="state" style="color:{STATE[contact.state].color}">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"></path></svg>
       {STATE[contact.state].long}
@@ -891,8 +928,21 @@
     font-size: 12px;
     color: var(--muted);
   }
-  .state {
+  .anchor {
+    position: relative;
     margin-left: auto;
+  }
+  .icon.bell {
+    width: 36px;
+    height: 36px;
+    font-size: 16px;
+    opacity: 0.6;
+  }
+  .bell.on,
+  .bell:hover {
+    opacity: 1;
+  }
+  .state {
     display: flex;
     align-items: center;
     gap: 6px;

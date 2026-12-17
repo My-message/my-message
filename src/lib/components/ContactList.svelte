@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Contact } from "../api";
   import { PRESENCE, STATE } from "../util";
+  import { isQuiet } from "../quiet";
   import Avatar from "./Avatar.svelte";
 
   let {
@@ -47,7 +48,7 @@
         {/if}
         <Avatar name={c.name} avatar={c.avatar} kp={c.keyprint} state={c.state} size={36} />
         <span class="text">
-          <span class="name">{c.name}</span>
+          <span class="name">{c.name}{#if isQuiet(c.muted_until, Date.now())}<span class="muted-icon" title="ปิดเสียงอยู่"> 🔕<span class="sr"> ปิดเสียงอยู่</span></span>{/if}</span>
           <span class="sub">
             {c.department ? `${c.department} · ` : ""}<span
               class="pres {c.presence}"

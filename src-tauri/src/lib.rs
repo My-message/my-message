@@ -3,6 +3,7 @@
 
 mod core;
 mod pasted;
+mod quiet;
 mod search;
 
 use crate::core::{Core, DEFAULT_AWAY_MESSAGE, MAX_AWAY_MESSAGE, keys, lock};
@@ -203,6 +204,7 @@ fn contact_json(c: &Core, ct: &Contact, summary: Option<(u32, i64)>) -> Value {
         "host": c.address(&ct.key).map(|a| a.ip().to_string()),
         "unread": unread,
         "last_at": last_at,
+        "muted_until": c.quiet(&quiet::mute_key(ct.id.0)).json(),
         "pending": c.messenger.pending(ct.id),
         "composer": match c.messenger.composer(ct.id) {
             Composer::Enabled => "enabled",
@@ -321,6 +323,7 @@ fn start_discovery(app: &AppHandle, c: &Arc<Core>) -> Res<()> {
             notify(
                 &app,
                 &c2,
+                None,
                 "มีคนใหม่ในวง",
                 &format!("{} เข้ามาในวง LAN", announcement.name),
             );
@@ -1028,6 +1031,82 @@ fn set_flag(s: State<'_, Shared>, key: String, on: bool) -> Res<()> {
     Ok(())
 }
 
+// ----- do not disturb and mutes ---------------------------------------------
+
+/// The tray's "ห้ามรบกวน" item, ticked while do not disturb is on.
+struct DndMenu(CheckMenuItem<tauri::Wry>);
+
+fn dnd_json(c: &Core) -> Value {
+    let q = c.quiet(quiet::DND);
+    json!({ "until": match q { quiet::Quiet::Until(t) => json!(t), _ => Value::Null },
+        "forever": q == quiet::Quiet::Forever })
+}
+
+/// After do not disturb changed (or was looked at): tick the tray, tell
+/// every window.
+fn dnd_changed(app: &AppHandle, c: &Core) -> Value {
+    if let Some(m) = app.try_state::<DndMenu>() {
+        let _ = m.0.set_checked(c.quiet(quiet::DND).is_on());
+    }
+    let v = dnd_json(c);
+    let _ = app.emit("dnd", v.clone());
+    v
+}
+
+/// Do not disturb as it stands now. Also puts the tray tick right once a
+/// timed one has ended.
+#[tauri::command]
+fn dnd_state(app: AppHandle) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    if let Some(m) = app.try_state::<DndMenu>() {
+        let _ = m.0.set_checked(c.quiet(quiet::DND).is_on());
+    }
+    Ok(dnd_json(&c))
+}
+
+/// Do not disturb until `until` (ms), for good (`forever`), or off.
+#[tauri::command]
+fn set_dnd(app: AppHandle, until: Option<i64>, forever: bool) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let v = quiet::Quiet::request(until, forever, now_ms())?;
+    c.messenger
+        .set_setting(quiet::DND, v.as_deref())
+        .map_err(err)?;
+    Ok(dnd_changed(&app, &c))
+}
+
+/// Mute `contact` until `until` (ms), for good (`forever`), or unmute.
+/// Returns the new `muted_until`.
+#[tauri::command]
+fn set_mute(app: AppHandle, contact: u64, until: Option<i64>, forever: bool) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    c.messenger
+        .contact(ContactId(contact))
+        .ok_or("ไม่พบคนนี้ในรายชื่อ")?;
+    let v = quiet::Quiet::request(until, forever, now_ms())?;
+    let key = quiet::mute_key(contact);
+    c.messenger.set_setting(&key, v.as_deref()).map_err(err)?;
+    let _ = app.emit("presence", ());
+    Ok(c.quiet(&key).json())
+}
+
+/// The tray item: do not disturb until turned off, or off. Works while the
+/// app is locked, since it shows nothing.
+fn toggle_dnd(app: &AppHandle) {
+    let Ok(c) = core(&app.state::<Shared>()) else {
+        return;
+    };
+    let on = !c.quiet(quiet::DND).is_on();
+    if c.messenger
+        .set_setting(quiet::DND, on.then_some("forever"))
+        .is_ok()
+    {
+        dnd_changed(app, &c);
+    }
+}
+
 // ----- away ------------------------------------------------------------------
 
 /// The tray's "ไม่อยู่" item, kept to tick it when away changes elsewhere.
@@ -1302,8 +1381,14 @@ fn toggle_quick(app: &AppHandle) {
 
 // ----- events and notifications -----------------------------------------------------
 
-fn notify(app: &AppHandle, c: &Core, title: &str, body: &str) {
+/// Show a system notification about `from` (or about nobody in particular),
+/// unless notifications are off, do not disturb is on or `from` is muted.
+fn notify(app: &AppHandle, c: &Core, from: Option<ContactId>, title: &str, body: &str) {
     if !c.flag(keys::NOTIFY, true) {
+        return;
+    }
+    let mute = from.map_or(quiet::Quiet::Off, |id| c.quiet(&quiet::mute_key(id.0)));
+    if !quiet::should_notify(c.quiet(quiet::DND), mute) {
         return;
     }
     // A focused window already shows the message, unless it is locked: then
@@ -1368,6 +1453,7 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                     notify(
                         &app,
                         &c,
+                        Some(m.contact),
                         &name(m.contact),
                         &format!("{}\n(Ctrl+Shift+Space เพื่อตอบ)", m.body),
                     );
@@ -1400,7 +1486,13 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                     id,
                     created_at,
                 } => {
-                    notify(&app, &c, &name(*contact), "ส่งข้อความลับมา กดค้างเพื่ออ่านในแอป");
+                    notify(
+                        &app,
+                        &c,
+                        Some(*contact),
+                        &name(*contact),
+                        "ส่งข้อความลับมา กดค้างเพื่ออ่านในแอป",
+                    );
                     json!({ "kind": "secret", "contact": contact.0,
                         "id": id.to_ulid_string(), "created_at": created_at })
                 }
@@ -1411,6 +1503,7 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                     notify(
                         &app,
                         &c,
+                        Some(t.contact),
                         &name(t.contact),
                         &format!("ต้องการส่ง {} ({} ไฟล์)", t.name, t.files),
                     );
@@ -1494,9 +1587,12 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let away_now = core(&app.state::<Shared>()).is_ok_and(|c| c.away().0);
     let away = CheckMenuItem::with_id(app, "away", "ไม่อยู่", true, away_now, None::<&str>)?;
+    let dnd_now = core(&app.state::<Shared>()).is_ok_and(|c| c.quiet(quiet::DND).is_on());
+    let dnd = CheckMenuItem::with_id(app, "dnd", "ห้ามรบกวน", true, dnd_now, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "ออกจากแอป", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &dock, &quick, &away, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &dock, &quick, &away, &dnd, &quit])?;
     app.manage(AwayMenu(away));
+    app.manage(DndMenu(dnd));
     let mut b = TrayIconBuilder::with_id("main")
         .tooltip("my-message")
         .menu(&menu)
@@ -1510,6 +1606,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "quick" => toggle_quick(app),
             "away" => toggle_away(app),
+            "dnd" => toggle_dnd(app),
             "quit" => quit_app(app),
             _ => {}
         })
@@ -1626,6 +1723,9 @@ pub fn run() {
             typing,
             edit_message,
             unsend_message,
+            dnd_state,
+            set_dnd,
+            set_mute,
             send_text_many,
             send_files_many,
             send_pasted_image,

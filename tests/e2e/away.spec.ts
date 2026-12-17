@@ -2,6 +2,11 @@ import { expect, test, type Page } from "@playwright/test";
 import { openChat } from "./helpers";
 
 const statusButton = (page: Page) => page.getByRole("button", { name: /^สถานะของฉัน/ });
+/** The status button opens a menu; its first item sets away. */
+async function openAway(page: Page) {
+  await statusButton(page).click();
+  await page.getByRole("menuitem", { name: "ตั้งสถานะไม่อยู่…" }).click();
+}
 const dialog = (page: Page) => page.getByRole("dialog", { name: "สถานะไม่อยู่" });
 const bar = (page: Page) => page.getByRole("status").filter({ hasText: "คุณตั้งสถานะไม่อยู่" });
 const replySwitch = (page: Page) => dialog(page).getByRole("switch", { name: "ตอบกลับอัตโนมัติ" });
@@ -13,7 +18,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("going away shows the bar, and coming back removes it", async ({ page }) => {
-  await statusButton(page).click();
+  await openAway(page);
   await expect(replySwitch(page)).toHaveAttribute("aria-checked", "true");
   await messageField(page).fill("ประชุมถึงบ่ายสองครับ");
   await dialog(page).getByRole("button", { name: "ตั้งเป็นไม่อยู่" }).click();
@@ -28,7 +33,7 @@ test("going away shows the bar, and coming back removes it", async ({ page }) =>
 });
 
 test("an empty or too long message is refused", async ({ page }) => {
-  await statusButton(page).click();
+  await openAway(page);
   await messageField(page).fill("   ");
   await dialog(page).getByRole("button", { name: "ตั้งเป็นไม่อยู่" }).click();
   await expect(dialog(page).getByRole("alert")).toHaveText("ใส่ข้อความตอบกลับก่อน");
@@ -41,7 +46,7 @@ test("an empty or too long message is refused", async ({ page }) => {
 });
 
 test("with the auto-reply off the message is not used", async ({ page }) => {
-  await statusButton(page).click();
+  await openAway(page);
   await replySwitch(page).click();
   await expect(replySwitch(page)).toHaveAttribute("aria-checked", "false");
   await expect(messageField(page)).toBeDisabled();
@@ -50,7 +55,7 @@ test("with the auto-reply off the message is not used", async ({ page }) => {
 });
 
 test("the default message can be put back", async ({ page }) => {
-  await statusButton(page).click();
+  await openAway(page);
   await messageField(page).fill("อะไรก็ได้");
   await dialog(page).getByRole("button", { name: "ใช้ข้อความเริ่มต้น" }).click();
   await expect(messageField(page)).toHaveValue(/ตอนนี้ไม่อยู่ที่เครื่อง/);

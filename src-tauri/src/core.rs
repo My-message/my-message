@@ -127,6 +127,14 @@ impl Core {
         self.messenger.setting(key).ok().flatten()
     }
 
+    /// A do-not-disturb or mute setting as it stands now.
+    pub fn quiet(&self, key: &str) -> crate::quiet::Quiet {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        crate::quiet::Quiet::parse(self.setting(key).as_deref(), now)
+    }
+
     pub fn flag(&self, key: &str, default: bool) -> bool {
         self.setting(key).map_or(default, |v| v == "1")
     }

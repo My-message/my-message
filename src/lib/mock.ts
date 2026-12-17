@@ -58,6 +58,8 @@ const contacts: any[] = people.map(([name, department, state, presence, fp], i) 
   old_fingerprint: state === "key_changed" ? fp : null,
   host: presence === "offline" ? null : `192.168.1.${20 + i}`,
   unread: i === 0 ? 2 : 0,
+  // ปิยะ was muted earlier, until turned back on.
+  muted_until: i === 2 ? "forever" : null,
   pending: 0,
   last_at: now - i * 7 * min,
   composer: state === "key_changed" ? "key_changed" : presence === "offline" ? "offline" : "enabled",
@@ -216,7 +218,21 @@ const handlers: Record<string, (a: any) => any> = {
     onboarded = true;
     return me;
   },
-  contacts: () => contacts,
+  // Ended mutes read as off, as the core reports them.
+  contacts: () => contacts.map((c) => ({ ...c, muted_until: quiet(c.muted_until) })),
+  dnd_state: () => dndJson(),
+  set_dnd: (a) => {
+    dnd = quietRequest(a.until, a.forever);
+    emit("dnd", dndJson());
+    return dndJson();
+  },
+  set_mute: (a) => {
+    const c = contacts.find((c) => c.id === a.contact);
+    if (!c) throw "ไม่พบคนนี้ในรายชื่อ";
+    c.muted_until = quietRequest(a.until, a.forever);
+    emit("presence", null);
+    return quiet(c.muted_until);
+  },
   conversation: (a) => chats[a.contact] ?? [],
   // The same matching as the real search; the whole message is the snippet.
   search_messages: (a) => {
@@ -498,6 +514,35 @@ const handlers: Record<string, (a: any) => any> = {
 
 const typingSent: { contact: number; typing: boolean }[] = [];
 
+// Do not disturb and mutes, as the core keeps them.
+let dnd: number | "forever" | null = null;
+const quiet = (v: any) => (v === "forever" || (typeof v === "number" && v > Date.now()) ? v : null);
+const dndJson = () => {
+  const v = quiet(dnd);
+  return { until: typeof v === "number" ? v : null, forever: v === "forever" };
+};
+function quietRequest(until: number | null, forever: boolean) {
+  if (forever) return "forever" as const;
+  if (until === null || until === undefined) return null;
+  if (until <= Date.now()) throw "เวลานี้ผ่านไปแล้ว";
+  if (until - Date.now() > 7 * 86_400_000) throw "ตั้งได้ไม่เกิน 7 วัน ถ้านานกว่านั้นเลือก จนกว่าจะปิดเอง";
+  return until;
+}
+/** Whether the core would show a banner about `contact`; tests read `mock.notified`. */
+const notified: { contact: number; shown: boolean }[] = [];
+
+/** A message from `contact` arrives, as the core would report it. */
+function receive(contact: number, body: string) {
+  const m = msg(contact, false, body, 0, "delivered");
+  chats[contact] ??= [];
+  chats[contact].push(m);
+  const c = contacts.find((c) => c.id === contact);
+  if (c) c.unread += 1;
+  notified.push({ contact, shown: !quiet(dnd) && !quiet(c?.muted_until) });
+  emit("core", { kind: "message", message: m });
+  return m.id;
+}
+
 function ownMessage(id: string) {
   const m = Object.values(chats)
     .flat()
@@ -514,6 +559,8 @@ function mayChange(m: any) {
 
 export const mock = {
   typingSent,
+  notified,
+  receive,
   async invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
     const h = handlers[cmd];
     if (!h) throw `mock: no command ${cmd}`;

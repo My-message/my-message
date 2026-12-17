@@ -5,7 +5,9 @@
   import { pickFiles } from "../pick";
   import Chat from "./Chat.svelte";
   import ContactList from "./ContactList.svelte";
+  import Menu from "./Menu.svelte";
   import Modal from "./Modal.svelte";
+  import { HOUR, dndValue, isQuiet, tomorrowAt8, untilText, type DndState, type QuietValue } from "../quiet";
   import MultiSend from "./MultiSend.svelte";
   import Palette, { type Command } from "./Palette.svelte";
   import Radar from "./Radar.svelte";
@@ -27,6 +29,41 @@
   let transfers = $state<Transfer[]>([]);
   let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi" | "away">("");
   let away = $state<AwayState | null>(null);
+
+  // Do not disturb: kept by the core, which also stops the banners. The
+  // clock ends a timed one here and puts the tray tick right.
+  let dnd = $state<DndState | null>(null);
+  let statusMenu = $state(false);
+  let clock = $state(Date.now());
+  const dndOn = $derived(isQuiet(dndValue(dnd), clock));
+  $effect(() => {
+    const t = setInterval(() => {
+      clock = Date.now();
+      if (dnd?.until && dnd.until <= clock) call<DndState>("dnd_state").then((s) => (dnd = s)).catch(() => {});
+    }, 30_000);
+    return () => clearInterval(t);
+  });
+
+  async function setDnd(until: number | null, forever = false) {
+    try {
+      dnd = await call<DndState>("set_dnd", { until, forever });
+      clock = Date.now();
+      say(until === null && !forever ? "ปิดห้ามรบกวนแล้ว" : `ห้ามรบกวน${untilText(dndValue(dnd), "จนกว่าจะปิดเอง")}`);
+    } catch (e) {
+      say(why(e));
+    }
+  }
+
+  /** Mute `contact` (or unmute with both empty). */
+  async function mute(contact: number, until: number | null, forever = false) {
+    try {
+      const v = await call<QuietValue>("set_mute", { contact, until, forever });
+      contacts = contacts.map((c) => (c.id === contact ? { ...c, muted_until: v } : c));
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
 
   async function back() {
     if (!away) return;
@@ -151,6 +188,7 @@
     loadContacts();
     loadTransfers();
     call<AwayState>("away_state").then((s) => (away = s)).catch(() => {});
+    call<DndState>("dnd_state").then((s) => (dnd = s)).catch(() => {});
     const offs = [
       on<any>("core", (p) => {
         switch (p.kind) {
@@ -216,6 +254,10 @@
       }),
       on("presence", loadContacts),
       on<AwayState>("away", (s) => (away = s)),
+      on<DndState>("dnd", (s) => {
+        dnd = s;
+        clock = Date.now();
+      }),
       on<number>("open-chat", (id) => pick(id)),
     ];
     const t = setInterval(loadContacts, 15_000);
@@ -467,6 +509,20 @@
     { label: "ตั้งค่า", run: () => (modal = "settings") },
     { label: "ตั้งสถานะไม่อยู่ / ตอบกลับอัตโนมัติ", run: () => (modal = "away") },
     { label: "กลับมาแล้ว (เลิกสถานะไม่อยู่)", run: back },
+    { label: "ห้ามรบกวน 1 ชั่วโมง", run: () => setDnd(Date.now() + HOUR) },
+    { label: "ห้ามรบกวนถึง 8 โมงเช้าพรุ่งนี้", run: () => setDnd(tomorrowAt8()) },
+    { label: "ห้ามรบกวนจนกว่าจะปิดเอง", run: () => setDnd(null, true) },
+    { label: "ปิดห้ามรบกวน", run: () => setDnd(null) },
+    {
+      label: "ปิดเสียง / เปิดเสียง คนที่เปิดแชทอยู่",
+      run: async () => {
+        if (!current) return say("เปิดแชทกับคนที่จะปิดเสียงก่อน");
+        const c = current;
+        const muted = isQuiet(c.muted_until, Date.now());
+        const r = await (muted ? mute(c.id, null) : mute(c.id, null, true));
+        say(r ?? (muted ? `เปิดการแจ้งเตือนของ ${c.name} แล้ว` : `ปิดเสียง ${c.name} จนกว่าจะเปิดเอง`));
+      },
+    },
     {
       label: "เปลี่ยนสถานะ ซ่อนตัว/แสดงตัวบนเรดาร์",
       run: async () => {
@@ -480,7 +536,7 @@
   ];
 </script>
 
-<div class="app" class:narrow class:inchat={narrow && current} class:isaway={away?.away}>
+<div class="app" class:narrow class:inchat={narrow && current} class:isaway={away?.away || dndOn}>
   <header class="top">
     <span class="logo">
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="5" fill="none" stroke="#3DD6B5" stroke-width="2"></circle><circle cx="12" cy="12" r="1.6" fill="#3DD6B5"></circle></svg>
@@ -489,9 +545,30 @@
     <button class="search" onclick={() => (modal = "palette")} aria-keyshortcuts="Control+K" aria-label="ค้นหาคน หรือพิมพ์คำสั่ง (Ctrl+K)">
       <span>ค้นหาคน หรือพิมพ์คำสั่ง</span><kbd>Ctrl K</kbd>
     </button>
-    <button class="status" class:off={away?.away} onclick={() => (modal = "away")} aria-label="สถานะของฉัน: {away?.away ? 'ไม่อยู่' : 'ออนไลน์'} (กดเพื่อเปลี่ยน)">
-      <span class="dot" aria-hidden="true"></span>{away?.away ? "ไม่อยู่" : "ออนไลน์"}
-    </button>
+    <span class="anchor">
+      <button
+        class="status"
+        class:off={away?.away}
+        aria-haspopup="menu"
+        aria-expanded={statusMenu}
+        onclick={() => (statusMenu = !statusMenu)}
+        aria-label="สถานะของฉัน: {away?.away ? 'ไม่อยู่' : 'ออนไลน์'}{dndOn ? ' · ห้ามรบกวน' : ''} (กดเพื่อเปลี่ยน)">
+        <span class="dot" aria-hidden="true"></span>{away?.away ? "ไม่อยู่" : "ออนไลน์"}{#if dndOn}<span aria-hidden="true">🔕</span>{/if}
+      </button>
+      {#if statusMenu}
+        <Menu
+          label="สถานะและการแจ้งเตือน"
+          close={() => (statusMenu = false)}
+          items={[
+            { label: away?.away ? "แก้ไขสถานะไม่อยู่…" : "ตั้งสถานะไม่อยู่…", run: () => (modal = "away") },
+            ...(away?.away ? [{ label: "กลับมาแล้ว", run: back }] : []),
+            { label: "ห้ามรบกวน 1 ชั่วโมง", run: () => setDnd(Date.now() + HOUR) },
+            { label: "ห้ามรบกวนถึง 8 โมงเช้าพรุ่งนี้", run: () => setDnd(tomorrowAt8()) },
+            { label: "ห้ามรบกวนจนกว่าจะปิดเอง", run: () => setDnd(null, true) },
+            ...(dndOn ? [{ label: "ปิดห้ามรบกวน", run: () => setDnd(null) }] : []),
+          ]} />
+      {/if}
+    </span>
     <span class="lan" role="status"><span class="dot" aria-hidden="true"></span>LAN · {online} คนออนไลน์</span>
     <button class="ib" onclick={() => (modal = "transfers")} aria-label="ศูนย์ส่งไฟล์{offers ? ` มีคำขอ ${offers}` : ''}">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"></path></svg>
@@ -505,6 +582,14 @@
     </button>
   </header>
 
+  {#if away?.away || dndOn}
+  <div class="bars">
+  {#if dndOn}
+    <div class="awaybar dndbar" role="status">
+      <span class="grow">🔕 ห้ามรบกวน{untilText(dndValue(dnd), "จนกว่าจะปิดเอง", clock)} · ข้อความยังเข้าตามปกติแต่ไม่แจ้งเตือน</span>
+      <button class="btn small" onclick={() => setDnd(null)}>ปิดห้ามรบกวน</button>
+    </div>
+  {/if}
   {#if away?.away}
     <div class="awaybar" role="status">
       <span class="grow">
@@ -514,6 +599,8 @@
       <button class="btn small" onclick={() => (modal = "away")}>แก้ไข</button>
       <button class="btn small primary" onclick={back}>กลับมาแล้ว</button>
     </div>
+  {/if}
+  </div>
   {/if}
 
   <aside aria-label="คนในวง LAN">
@@ -547,6 +634,7 @@
         {send}
         {react}
         {change}
+        mute={(until: number | null, forever?: boolean) => mute(current!.id, until, forever)}
         typing={!!typing[current.id]}
         {sendSecret}
         {attach}
@@ -619,8 +707,17 @@
     grid-template-rows: 56px auto minmax(0, 1fr);
     grid-template-areas: "top top" "away away" "aside main";
   }
-  .awaybar {
+  .bars {
     grid-area: away;
+  }
+  .anchor {
+    position: relative;
+  }
+  .awaybar.dndbar {
+    background: #17202e;
+    border-bottom-color: var(--accent);
+  }
+  .awaybar {
     display: flex;
     align-items: center;
     gap: 8px;
