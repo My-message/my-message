@@ -24,13 +24,14 @@ mod files_tests;
 
 pub use files::{RESUME_WINDOW, TransferInfo};
 pub use secret::{READ_TIME, SecretStore};
-pub use wire::{MAX_BODY_BYTES, Wire, new_message_id};
+pub use wire::{MAX_BODY_BYTES, MAX_QUOTE_CHARS, Wire, new_message_id};
 
 use crate::channel::{
     Capabilities, Channel, ChannelError, ChannelReader, ChannelWriter, HANDSHAKE_TIMEOUT, PeerInfo,
 };
 use crate::db::{
-    Database, DbError, Direction, MessageId, MessageStatus, QUEUE_EXPIRY_MS, StoredMessage, now_ms,
+    Database, DbError, Direction, MessageId, MessageStatus, QUEUE_EXPIRY_MS, StoredMessage,
+    StoredQuote, now_ms,
 };
 use crate::discovery::{Discovery, may_connect};
 use crate::identity::{Identity, PublicId};
@@ -262,6 +263,8 @@ pub enum SendError {
     NotQueued,
     #[error("too many recipients")]
     TooManyRecipients,
+    #[error("no such message in this conversation")]
+    UnknownMessage,
     #[error(transparent)]
     Channel(#[from] ChannelError),
     #[error(transparent)]
@@ -658,6 +661,31 @@ impl Messenger {
         Ok(msg)
     }
 
+    /// Send `body` as a reply to `reply_to`, a message of the conversation
+    /// with `to` (theirs or ours). The reply carries the start of it, so
+    /// the quote still shows once the original is gone.
+    pub fn send_reply(
+        &self,
+        to: ContactId,
+        body: &str,
+        reply_to: MessageId,
+    ) -> Result<StoredMessage, SendError> {
+        if body.len() > MAX_BODY_BYTES {
+            return Err(SendError::TooLong);
+        }
+        let original = lock(&self.inner.db)
+            .message_in(to, reply_to)?
+            .ok_or(SendError::UnknownMessage)?;
+        let quote = StoredQuote {
+            id: original.id,
+            mine: original.direction == Direction::Outgoing,
+            text: quote_text(&original.body),
+        };
+        let msg = self.inner.queue_message(to, body, false, Some(quote))?;
+        self.inner.wake();
+        Ok(msg)
+    }
+
     /// Answer each person who writes (a message or a secret) once with
     /// `text`, until this is called again; `None` stops answering. Every
     /// call starts afresh, so a new spell away answers everyone again.
@@ -693,7 +721,7 @@ impl Messenger {
 
     /// Store `body` for `to` as a queued message (the pump sends it).
     fn queue_text(&self, to: ContactId, body: &str) -> Result<StoredMessage, SendError> {
-        self.inner.queue_message(to, body, false)
+        self.inner.queue_message(to, body, false, None)
     }
 
     /// Cancel a message that is still waiting. Fails with `NotQueued` once
@@ -872,6 +900,7 @@ impl Inner {
         to: ContactId,
         body: &str,
         auto: bool,
+        reply: Option<StoredQuote>,
     ) -> Result<StoredMessage, SendError> {
         if lock(&self.book).get(to).is_none() {
             return Err(SendError::UnknownContact);
@@ -885,6 +914,7 @@ impl Inner {
             created_at: now,
             status: MessageStatus::Queued,
             auto,
+            reply,
         };
         {
             let db = lock(&self.db);
@@ -911,7 +941,7 @@ impl Inner {
             }
             text
         };
-        match self.queue_message(from, &text, true) {
+        match self.queue_message(from, &text, true, None) {
             Ok(m) => {
                 self.emit(UiEvent::AutoReplied(m));
                 self.wake();
@@ -1030,6 +1060,11 @@ impl Inner {
                 created_at: m.created_at,
                 body: m.body.clone(),
                 auto: m.auto,
+                reply: m.reply.as_ref().map(|q| wire::Quote {
+                    id: q.id.0,
+                    mine: q.mine,
+                    text: q.text.clone(),
+                }),
             };
             if self.deliver(&c, &wire, None).is_err() {
                 // Back in the queue, unless an ack got here first.
@@ -1278,6 +1313,7 @@ impl Inner {
                 created_at,
                 body,
                 auto,
+                reply,
             } => {
                 let m = StoredMessage {
                     id: MessageId(id),
@@ -1287,6 +1323,13 @@ impl Inner {
                     created_at,
                     status: MessageStatus::Delivered,
                     auto,
+                    // What the sender wrote is ours to them, and the other
+                    // way round.
+                    reply: reply.map(|q| StoredQuote {
+                        id: MessageId(q.id),
+                        mine: !q.mine,
+                        text: q.text,
+                    }),
                 };
                 let new = lock(&self.db).insert_message(&m).unwrap_or(false);
                 // Ack duplicates too: the sender may have missed our first ack.
@@ -1460,6 +1503,15 @@ impl Inner {
             return;
         }
         self.register_with(ch, Wire::decode(&first).ok());
+    }
+}
+
+/// The start of `body` a reply carries: at most `MAX_QUOTE_CHARS`
+/// characters, with `…` when cut.
+fn quote_text(body: &str) -> String {
+    match body.char_indices().nth(MAX_QUOTE_CHARS) {
+        Some((cut, _)) => format!("{}…", &body[..cut]),
+        None => body.to_owned(),
     }
 }
 

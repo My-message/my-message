@@ -14,6 +14,21 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 /// Most ids in one read receipt.
 pub const MAX_READ_IDS: usize = 1000;
+/// Longest quoted text a reply carries, in characters (`…` added when cut).
+pub const MAX_QUOTE_CHARS: usize = 200;
+/// Longest quoted text accepted, in bytes: 200 characters of up to 4 bytes.
+pub const MAX_QUOTE_BYTES: usize = 800;
+
+/// What a reply answers, as the sender sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    pub id: [u8; 16],
+    /// The quoted message was written by the sender of the reply.
+    pub mine: bool,
+    /// The start of the quoted message, shown when the receiver no longer
+    /// has it.
+    pub text: String,
+}
 
 /// A new ULID: 48-bit millisecond time, then 80 random bits. Sorts by time.
 pub fn new_message_id(now_ms: i64) -> MessageId {
@@ -64,6 +79,10 @@ pub enum Wire {
         /// without the field read an auto-reply as an ordinary message.
         #[serde(default, skip_serializing_if = "is_false")]
         auto: bool,
+        /// The message this one answers. Left out when it answers nothing,
+        /// for the same reason as `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<Quote>,
     },
     AckDelivered {
         id: [u8; 16],
@@ -153,6 +172,9 @@ impl Wire {
             Wire::Msg { body, .. } | Wire::Secret { body, .. } if body.len() > MAX_BODY_BYTES => {
                 Err(WireError::TooLong)
             }
+            Wire::Msg { reply: Some(q), .. } if q.text.len() > MAX_QUOTE_BYTES => {
+                Err(WireError::TooLong)
+            }
             Wire::AckRead { ids } if ids.len() > MAX_READ_IDS => Err(WireError::TooLong),
             Wire::FileOffer { entries, .. }
                 if entries.len() > MAX_ENTRIES
@@ -201,12 +223,14 @@ mod tests {
                 created_at: 7,
                 body: "สวัสดี".into(),
                 auto: false,
+                reply: None,
             },
             Wire::Msg {
                 id: [1; 16],
                 created_at: 7,
                 body: "ไม่อยู่".into(),
                 auto: true,
+                reply: None,
             },
             Wire::AckDelivered { id: [2; 16] },
             Wire::AckRead {
@@ -310,6 +334,7 @@ mod tests {
                 created_at: 5,
                 body: "สวัสดี".into(),
                 auto: false,
+                reply: None,
             }
         );
         // And an ordinary message is the same bytes it always was, so older
@@ -319,8 +344,30 @@ mod tests {
             created_at: 5,
             body: "สวัสดี".into(),
             auto: false,
+            reply: None,
         };
         assert_eq!(now.encode(), bytes);
+    }
+
+    #[test]
+    fn replies_round_trip_and_long_quotes_are_rejected() {
+        let reply = |text: String| Wire::Msg {
+            id: [8; 16],
+            created_at: 6,
+            body: "ส่งแล้วครับ".into(),
+            auto: false,
+            reply: Some(Quote {
+                id: [7; 16],
+                mine: false,
+                text,
+            }),
+        };
+        let ok = reply("ก".repeat(MAX_QUOTE_CHARS));
+        assert_eq!(Wire::decode(&ok.encode()).unwrap(), ok);
+        assert!(matches!(
+            Wire::decode(&reply("x".repeat(MAX_QUOTE_BYTES + 1)).encode()),
+            Err(WireError::TooLong)
+        ));
     }
 
     #[test]
@@ -334,6 +381,7 @@ mod tests {
             created_at: 0,
             body: "x".repeat(MAX_BODY_BYTES + 1),
             auto: false,
+            reply: None,
         };
         assert_eq!(Wire::decode(&big.encode()), Err(WireError::TooLong));
     }

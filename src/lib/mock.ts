@@ -114,6 +114,25 @@ chats[1].unshift(
   }),
 );
 
+// Replies with วิทยา: one quoting our message, one whose original is gone
+// from this device, and one whose sender put other words in the quote.
+{
+  const ours = chats[2][1];
+  const reply = (body: string, ago: number, r: { id: string; mine: boolean; text: string }) => ({
+    ...msg(2, false, body, ago),
+    reply: r,
+  });
+  chats[2].push(
+    reply("ตั้งชื่อเครื่องตรงไหนครับ", 38, { id: ours.id, mine: true, text: ours.body }),
+    reply("อันนี้ยังใช้ได้อยู่ไหมครับ", 37, {
+      id: "9".repeat(26),
+      mine: true,
+      text: "เอกสารประกอบการประชุมไตรมาสก่อน",
+    }),
+    reply("เข้าใจแล้วครับ", 36, { id: ours.id, mine: true, text: "คำที่ไม่เคยพิมพ์" }),
+  );
+}
+
 // Away: ours, and นภา's (already away, so she answers once by herself).
 const AWAY_DEFAULT = "ตอนนี้ไม่อยู่ที่เครื่อง จะตอบกลับเมื่อกลับมาครับ/ค่ะ";
 const awayState = { away: false, reply_on: true, message: AWAY_DEFAULT, default_message: AWAY_DEFAULT, max: 500 };
@@ -209,7 +228,14 @@ const handlers: Record<string, (a: any) => any> = {
   },
   send_text: (a) => {
     const c = contacts.find((c) => c.id === a.contact)!;
-    const m = msg(a.contact, true, a.body, 0, "queued");
+    let reply = null;
+    if (a.replyTo) {
+      const o = (chats[a.contact] ?? []).find((m) => m.id === a.replyTo && !m.secret);
+      if (!o) throw "ไม่พบข้อความที่จะตอบ";
+      const chars = [...o.body];
+      reply = { id: o.id, mine: o.outgoing, text: chars.length > 200 ? chars.slice(0, 200).join("") + "…" : o.body };
+    }
+    const m = { ...msg(a.contact, true, a.body, 0, "queued"), reply };
     (chats[a.contact] ??= []).push(m);
     if (c.composer === "offline") {
       setTimeout(() => recount(a.contact), 0);

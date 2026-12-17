@@ -57,6 +57,9 @@ export interface Message {
   secret?: boolean;
   /** Sent by the away auto-reply (ours or theirs). */
   auto?: boolean;
+  /** The message this one answers: `mine` when we wrote that one, `text`
+   * its start as the reply carried it (shown once the original is gone). */
+  reply?: { id: string; mine: boolean; text: string } | null;
 }
 
 /** Away and its auto-reply (`away_state`, `set_away`, the `away` event). */

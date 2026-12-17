@@ -143,6 +143,7 @@ fn the_same_message_sent_twice_shows_once() {
         created_at: now_ms(),
         body: "once".into(),
         auto: false,
+        reply: None,
     };
     a.m.inner.deliver(&c, &w, None).unwrap();
     a.m.inner.deliver(&c, &w, None).unwrap();
@@ -691,6 +692,7 @@ fn cancelled_messages_never_leave_and_old_ones_expire_and_can_be_retried() {
         created_at: now_ms() - 8 * 86_400_000,
         status: MessageStatus::Queued,
         auto: false,
+        reply: None,
     };
     lock(&a.m.inner.db).insert_message(&old).unwrap();
     a.m.inner.pump_once();
@@ -962,4 +964,87 @@ fn a_secret_is_answered_too() {
         a.wait(SEC, |e| matches!(e, UiEvent::Message(m) if m.auto))
             .is_some()
     );
+}
+
+// ----- replies -------------------------------------------------------------
+
+fn next_message(n: &Node) -> StoredMessage {
+    match n.wait(SEC * 5, |e| matches!(e, UiEvent::Message(_))) {
+        Some(UiEvent::Message(m)) => m,
+        _ => panic!("no message arrived"),
+    }
+}
+
+fn quote(m: &StoredMessage) -> (MessageId, bool, &str) {
+    let q = m.reply.as_ref().expect("not a reply");
+    (q.id, q.mine, q.text.as_str())
+}
+
+#[test]
+fn a_reply_quotes_their_message_or_ours_on_both_sides() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let question = b.m.send_text(a_at_b, "ส่งไฟล์รายงานให้หน่อยค่ะ").unwrap();
+    let got = next_message(&a);
+    assert_eq!(got.id, question.id);
+
+    // a answers b's message: on a it quotes b (not mine), on b it quotes b's own.
+    let answer = a.m.send_reply(b_at_a, "ส่งแล้วครับ", question.id).unwrap();
+    assert_eq!(quote(&answer), (question.id, false, "ส่งไฟล์รายงานให้หน่อยค่ะ"));
+    let at_b = next_message(&b);
+    assert_eq!(at_b.body, "ส่งแล้วครับ");
+    assert_eq!(quote(&at_b), (question.id, true, "ส่งไฟล์รายงานให้หน่อยค่ะ"));
+    // Kept that way on both sides.
+    assert_eq!(
+        a.m.conversation(b_at_a).unwrap().last().unwrap().reply,
+        answer.reply
+    );
+    assert_eq!(
+        b.m.conversation(a_at_b).unwrap().last().unwrap().reply,
+        at_b.reply
+    );
+
+    // a quotes its own message: mine on a, theirs on b.
+    let own = a.m.send_reply(b_at_a, "แก้นิดนึง", answer.id).unwrap();
+    assert_eq!(quote(&own), (answer.id, true, "ส่งแล้วครับ"));
+    assert_eq!(quote(&next_message(&b)), (answer.id, false, "ส่งแล้วครับ"));
+}
+
+#[test]
+fn a_reply_quotes_only_its_own_conversation_and_cuts_long_text() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let c = node("c");
+    let c_at_a = a.sees(&c, "Kamon");
+    c.sees(&a, "Somchai");
+    let elsewhere = a.m.send_text(c_at_a, "เรื่องลับกับกมล").unwrap();
+    assert!(matches!(
+        a.m.send_reply(b_at_a, "ตอบ", elsewhere.id),
+        Err(SendError::UnknownMessage)
+    ));
+    assert!(matches!(
+        a.m.send_reply(b_at_a, "ตอบ", MessageId([9; 16])),
+        Err(SendError::UnknownMessage)
+    ));
+
+    let long = "ก".repeat(1000);
+    let original = b.m.send_text(a_at_b, &long).unwrap();
+    next_message(&a);
+    let r = a.m.send_reply(b_at_a, "ยาวไป", original.id).unwrap();
+    let expected = format!("{}…", "ก".repeat(MAX_QUOTE_CHARS));
+    assert_eq!(quote(&r).2, expected);
+    assert_eq!(quote(&next_message(&b)).2, expected);
+}
+
+#[test]
+fn a_reply_queued_while_they_are_offline_arrives_with_its_quote() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let question = b.m.send_text(a_at_b, "พรุ่งนี้ว่างไหม").unwrap();
+    next_message(&a);
+    go_offline(&a, &b);
+    let r = a.m.send_reply(b_at_a, "ว่างครับ", question.id).unwrap();
+    assert_eq!(a.m.pending(b_at_a), 1);
+    come_back(&a, &b);
+    assert!(until_status(&a, b_at_a, r.id, MessageStatus::Delivered));
+    let at_b = b.m.conversation(a_at_b).unwrap();
+    let got = at_b.iter().find(|m| m.id == r.id).unwrap();
+    assert_eq!(quote(got), (question.id, true, "พรุ่งนี้ว่างไหม"));
 }

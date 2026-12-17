@@ -93,6 +93,11 @@ fn message(m: &StoredMessage) -> Value {
         "created_at": m.created_at,
         "status": status_name(m.status),
         "auto": m.auto,
+        "reply": m.reply.as_ref().map(|q| json!({
+            "id": q.id.to_ulid_string(),
+            "mine": q.mine,
+            "text": q.text,
+        })),
     })
 }
 
@@ -349,14 +354,23 @@ fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
 }
 
 #[tauri::command]
-async fn send_text(app: AppHandle, contact: u64, body: String) -> Res<Value> {
+async fn send_text(
+    app: AppHandle,
+    contact: u64,
+    body: String,
+    reply_to: Option<String>,
+) -> Res<Value> {
     let c = core(&app.state::<Shared>())?;
     c.unlocked()?;
+    let reply_to = reply_to.as_deref().map(message_id).transpose()?;
     tauri::async_runtime::spawn_blocking(move || {
-        c.messenger
-            .send_text(ContactId(contact), &body)
-            .map(|m| message(&m))
-            .map_err(send_error)
+        let to = ContactId(contact);
+        match reply_to {
+            Some(id) => c.messenger.send_reply(to, &body, id),
+            None => c.messenger.send_text(to, &body),
+        }
+        .map(|m| message(&m))
+        .map_err(send_error)
     })
     .await
     .map_err(err)?
@@ -396,6 +410,7 @@ fn send_error(e: app_core::messaging::SendError) -> String {
             format!("ส่งได้ครั้งละไม่เกิน {} คน", app_core::messaging::MAX_RECIPIENTS)
         }
         E::UnknownContact => "ไม่พบคนนี้ในรายชื่อ".into(),
+        E::UnknownMessage => "ไม่พบข้อความที่จะตอบ".into(),
         E::KeyChanged => "กุญแจของคนนี้เปลี่ยน ต้องตัดสินใจก่อนส่ง".into(),
         E::TooLong => "ข้อความยาวเกินไป".into(),
         E::SecretUnsupported => "แอปของอีกฝ่ายยังไม่รองรับข้อความลับ".into(),

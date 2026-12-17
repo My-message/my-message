@@ -28,7 +28,8 @@
     /** Name of the verified contact this one shares a name with. */
     collisionName?: string | null;
     dropping?: boolean;
-    send: (text: string) => Promise<string | null>;
+    /** Send text, as a reply to `replyTo` when given. */
+    send: (text: string, replyTo?: string) => Promise<string | null>;
     sendSecret: (text: string) => Promise<string | null>;
     attach: () => void;
     verify: () => void;
@@ -148,6 +149,22 @@
   let draft = $state("");
   let error = $state("");
   let secretMode = $state(false);
+
+  // The message being answered, until sent or dropped.
+  let replyTo = $state<Message | null>(null);
+  const byId = $derived(new Map(messages.map((m) => [m.id, m])));
+  const canQuote = (m: Message) => !m.secret && !!m.body;
+
+  function startReply(m: Message) {
+    if (!canQuote(m) || secretMode || keyChanged) return;
+    replyTo = m;
+    tick().then(() => input?.focus());
+  }
+
+  // A secret answers nothing: secret mode drops the reply.
+  $effect(() => {
+    if (secretMode) untrack(() => (replyTo = null));
+  });
   let list: HTMLElement | undefined = $state();
   let input: HTMLInputElement | undefined = $state();
 
@@ -296,6 +313,7 @@
     secretMode = false;
     pinned = false;
     flash = null;
+    replyTo = null;
     untrack(() => {
       dropPasted();
       if (finding) {
@@ -318,11 +336,12 @@
     if (!text || keyChanged || (offline && secretMode)) return;
     error = "";
     pinned = false;
-    const r = await (secretMode ? sendSecret(text) : send(text));
+    const r = await (secretMode ? sendSecret(text) : send(text, replyTo?.id));
     if (r) error = r;
     else {
       draft = "";
       secretMode = false;
+      replyTo = null;
     }
     input?.focus();
   }
@@ -446,14 +465,33 @@
             🔒 ข้อความลับ · {m.status === "read" ? "เปิดอ่านแล้ว ลบจากทั้งสองเครื่อง" : "รอเปิดอ่าน"}
           </div>
         {:else}
+          {#if m.reply}
+            {@const o = byId.get(m.reply.id)}
+            {#if o && canQuote(o)}
+              <button type="button" class="quote" onclick={() => bringIntoView(o.id, true)} aria-label="ตอบกลับ {o.outgoing ? 'ข้อความของคุณ' : contact.name}: {o.body} (กดเพื่อไปที่ข้อความนั้น)">
+                <b>{o.outgoing ? "คุณ" : contact.name}</b>
+                <span class="qtext">{o.body}</span>
+              </button>
+            {:else}
+              <div class="quote gone">
+                <b>{m.reply.mine ? "คุณ" : contact.name}</b>
+                <span class="qtext">{m.reply.text}</span>
+                <span class="qnote">ข้อความเดิมไม่อยู่ในเครื่องนี้แล้ว</span>
+              </div>
+            {/if}
+          {/if}
           <!-- One line: the bubble keeps white space (pre-wrap). -->
-          <div class="bubble" class:waiting={m.status === "queued"}>{#if found && foundSet.has(m.id)}{#each markParts(m.body, found.q) as p, i (i)}{#if p.hit}<mark class:current={currentHit === m.id}>{p.text}</mark>{:else}{p.text}{/if}{/each}{:else}{m.body}{/if}</div>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="bubble" class:waiting={m.status === "queued"} oncontextmenu={(e) => { if (canQuote(m) && !secretMode && !keyChanged) { e.preventDefault(); startReply(m); } }}>{#if found && foundSet.has(m.id)}{#each markParts(m.body, found.q) as p, i (i)}{#if p.hit}<mark class:current={currentHit === m.id}>{p.text}</mark>{:else}{p.text}{/if}{/each}{:else}{m.body}{/if}</div>
           <span class="meta" class:bad={m.outgoing && m.status === "failed"}>
             {#if m.outgoing && m.status === "queued"}
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
             {/if}
             {#if m.auto}<span class="auto">ตอบกลับอัตโนมัติ ·</span>{/if}
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
+            {#if canQuote(m) && !secretMode && !keyChanged}
+              <button type="button" class="link reply" aria-label="ตอบกลับข้อความนี้" onclick={() => startReply(m)}>ตอบกลับ</button>
+            {/if}
             {#if m.outgoing && m.status === "queued"}
               <button type="button" class="link" aria-label="ยกเลิกข้อความที่รอส่ง" onclick={() => cancel(m.id)}>ยกเลิก</button>
             {:else if m.outgoing && m.status === "failed"}
@@ -484,6 +522,13 @@
     </div>
   {/if}
 
+  {#if replyTo}
+    <div class="replying" role="group" aria-label="กำลังตอบกลับ">
+      <span class="qtext one"><b>ตอบกลับ {replyTo.outgoing ? "ข้อความของคุณ" : contact.name}:</b> {replyTo.body}</span>
+      <button type="button" class="link" aria-label="ยกเลิกการตอบกลับ" onclick={() => { replyTo = null; input?.focus(); }}>✕</button>
+    </div>
+  {/if}
+
   <form class="composer" onsubmit={submit}>
     <button type="button" class="icon" aria-label="แนบไฟล์" onclick={attach} disabled={keyChanged}>
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 11l-8.5 8.5a5 5 0 01-7-7L14 4a3.5 3.5 0 015 5l-8.5 8.5a2 2 0 01-3-3L15 7"></path></svg>
@@ -505,6 +550,10 @@
           e.preventDefault();
           e.stopPropagation();
           dropPasted();
+        } else if (e.key === "Escape" && replyTo) {
+          e.preventDefault();
+          e.stopPropagation();
+          replyTo = null;
         }
       }}
     />
@@ -728,6 +777,71 @@
   }
   .auto {
     color: var(--warn);
+  }
+  /* Shown on pointing at or moving into the message, but always there for
+     the keyboard and screen readers. */
+  .reply {
+    opacity: 0;
+  }
+  .msgs li:hover .reply,
+  .msgs li:focus-within .reply {
+    opacity: 1;
+  }
+  .quote {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-width: 100%;
+    padding: 6px 10px;
+    border: 0;
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--soft);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+  }
+  button.quote {
+    cursor: pointer;
+  }
+  button.quote:hover {
+    background: var(--raised);
+  }
+  .quote.gone {
+    border-left-color: var(--line3);
+  }
+  .quote b {
+    color: var(--text);
+  }
+  .qtext {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  .qtext.one {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+    flex: 1;
+    min-width: 0;
+  }
+  .qnote {
+    color: var(--muted);
+    font-style: italic;
+  }
+  .replying {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 24px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    background: var(--card);
+    font-size: 13px;
   }
   .flash .bubble {
     outline: 2px solid var(--warn);

@@ -27,7 +27,7 @@ pub fn keychain_store() -> KeychainStore {
 }
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -140,6 +140,18 @@ pub struct StoredMessage {
     pub status: MessageStatus,
     /// Sent by the away auto-reply (ours or theirs).
     pub auto: bool,
+    /// The message this one answers.
+    pub reply: Option<StoredQuote>,
+}
+
+/// What a reply answers, as this device sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredQuote {
+    pub id: MessageId,
+    /// The quoted message is ours (we wrote it).
+    pub mine: bool,
+    /// The start of the quoted message, as the reply carried it.
+    pub text: String,
 }
 
 /// State of a file offer waiting for an offline recipient.
@@ -286,6 +298,9 @@ impl Database {
         if found < 3 {
             self.conn.execute_batch(SCHEMA_V3)?;
         }
+        if found < 4 {
+            self.conn.execute_batch(SCHEMA_V4)?;
+        }
         Ok(())
     }
 
@@ -357,8 +372,9 @@ impl Database {
     /// stored (a duplicate delivery), which is then left unchanged.
     pub fn insert_message(&self, m: &StoredMessage) -> Result<bool, DbError> {
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (id, peer_id, outgoing, body, created_at, status, auto)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO messages
+             (id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 m.id.0.as_slice(),
                 m.contact.0 as i64,
@@ -366,7 +382,10 @@ impl Database {
                 m.body,
                 m.created_at,
                 m.status.code(),
-                m.auto
+                m.auto,
+                m.reply.as_ref().map(|q| q.id.0.to_vec()),
+                m.reply.as_ref().map(|q| q.mine),
+                m.reply.as_ref().map(|q| q.text.as_str())
             ],
         )?;
         Ok(n == 1)
@@ -698,11 +717,25 @@ impl Database {
         })
     }
 
+    /// One message of the conversation with `contact`, if it is stored.
+    pub fn message_in(
+        &self,
+        contact: ContactId,
+        id: MessageId,
+    ) -> Result<Option<StoredMessage>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
+             WHERE id = ?1 AND peer_id = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![id.0.as_slice(), contact.0 as i64], message_row)?;
+        rows.next().map(|r| stored_message(r?)).transpose()
+    }
+
     /// The conversation with one contact, oldest first. Messages with the
     /// same timestamp keep their id order (ULIDs sort by time too).
     pub fn conversation(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
              WHERE peer_id = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([contact.0 as i64], message_row)?;
@@ -726,11 +759,11 @@ impl Database {
         // Lowering every body costs about twice the scan, so only do it when
         // the needle has a letter that has a case.
         let sql = if needle.bytes().any(|b| b.is_ascii_alphabetic()) {
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
              WHERE instr(lower(body), lower(?1)) > 0 AND (?2 IS NULL OR peer_id = ?2)
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         } else {
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
              WHERE instr(body, ?1) > 0 AND (?2 IS NULL OR peer_id = ?2)
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         };
@@ -980,6 +1013,16 @@ PRAGMA user_version = 3;
 COMMIT;
 ";
 
+/// Version 4: a reply keeps what it answers (all NULL for other messages).
+const SCHEMA_V4: &str = "
+BEGIN;
+ALTER TABLE messages ADD COLUMN reply_id BLOB;
+ALTER TABLE messages ADD COLUMN reply_mine INTEGER;
+ALTER TABLE messages ADD COLUMN reply_text TEXT;
+PRAGMA user_version = 4;
+COMMIT;
+";
+
 fn encode_trust(s: &TrustState) -> (i64, Option<PublicId>, Option<i64>) {
     match s {
         TrustState::New => (0, None, None),
@@ -1024,24 +1067,61 @@ fn decode_trust(
 }
 
 /// A message row, as `SELECT id, peer_id, outgoing, body, created_at,
-/// status, auto` gives it.
-type MessageRow = (Vec<u8>, i64, bool, String, i64, i64, bool);
+/// status, auto, reply_id, reply_mine, reply_text` gives it.
+struct MessageRow {
+    id: Vec<u8>,
+    peer: i64,
+    outgoing: bool,
+    body: String,
+    created_at: i64,
+    status: i64,
+    auto: bool,
+    reply: Option<(Vec<u8>, bool, String)>,
+}
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-    ))
+    let reply_id: Option<Vec<u8>> = r.get(7)?;
+    let reply_mine: Option<bool> = r.get(8)?;
+    let reply_text: Option<String> = r.get(9)?;
+    Ok(MessageRow {
+        id: r.get(0)?,
+        peer: r.get(1)?,
+        outgoing: r.get(2)?,
+        body: r.get(3)?,
+        created_at: r.get(4)?,
+        status: r.get(5)?,
+        auto: r.get(6)?,
+        reply: reply_id.map(|id| {
+            (
+                id,
+                reply_mine.unwrap_or(false),
+                reply_text.unwrap_or_default(),
+            )
+        }),
+    })
 }
 
 fn stored_message(
-    (id, peer, outgoing, body, created_at, status, auto): MessageRow,
+    MessageRow {
+        id,
+        peer,
+        outgoing,
+        body,
+        created_at,
+        status,
+        auto,
+        reply,
+    }: MessageRow,
 ) -> Result<StoredMessage, DbError> {
+    let corrupt = || DbError::Corrupt("messages");
+    let reply = match reply {
+        Some((id, mine, text)) => Some(StoredQuote {
+            id: MessageId(id.try_into().map_err(|_| corrupt())?),
+            mine,
+            text,
+        }),
+        None => None,
+    };
     Ok(StoredMessage {
         id: MessageId(id.try_into().map_err(|_| DbError::Corrupt("messages"))?),
         contact: ContactId(peer as u64),
@@ -1054,6 +1134,7 @@ fn stored_message(
         created_at,
         status: MessageStatus::from_code(status).ok_or(DbError::Corrupt("messages"))?,
         auto,
+        reply,
     })
 }
 
@@ -1105,6 +1186,7 @@ mod tests {
             created_at,
             status: MessageStatus::Delivered,
             auto: false,
+            reply: None,
         }
     }
 
@@ -1488,6 +1570,7 @@ mod tests {
                 created_at: i64::from(i),
                 status: MessageStatus::Delivered,
                 auto: false,
+                reply: None,
             })
             .unwrap();
         }
@@ -1753,7 +1836,7 @@ mod tests {
             insert_old_message(&db, "ก่อนรุ่น 3");
         }
         let db = Database::open_with_key(&t.path(), &key).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let m = &db.conversation(ContactId(1)).unwrap()[0];
         assert_eq!(m.body, "ก่อนรุ่น 3");
         assert!(!m.auto);
@@ -1766,6 +1849,62 @@ mod tests {
         db.insert_message(&reply).unwrap();
         assert!(db.conversation(ContactId(1)).unwrap()[1].auto);
         assert!(db.search_messages("ไม่อยู่", None, 5).unwrap()[0].auto);
+    }
+
+    #[test]
+    fn a_version_3_database_upgrades_to_4_and_replies_keep_what_they_answer() {
+        let t = TempDb::new("upgrade-4");
+        let key = [5; KEY_LEN];
+        {
+            std::fs::create_dir_all(t.path().parent().unwrap()).unwrap();
+            let conn = Connection::open(t.path()).unwrap();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+                .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            let db = Database { conn };
+            db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+            db.save_contact(&contact(2, TrustState::Verified)).unwrap();
+            insert_old_message(&db, "ก่อนรุ่น 4");
+        }
+        let db = Database::open_with_key(&t.path(), &key).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+        let old = &db.conversation(ContactId(1)).unwrap()[0];
+        assert_eq!(old.body, "ก่อนรุ่น 4");
+        assert_eq!(old.reply, None);
+
+        let quote = StoredQuote {
+            id: MessageId([1; 16]),
+            mine: true,
+            text: "ก่อนรุ่น 4".into(),
+        };
+        let reply = StoredMessage {
+            reply: Some(quote.clone()),
+            ..msg(2, ContactId(1), 20, "ตอบ")
+        };
+        db.insert_message(&reply).unwrap();
+        assert_eq!(
+            db.conversation(ContactId(1)).unwrap()[1].reply,
+            Some(quote.clone())
+        );
+        assert_eq!(
+            db.search_messages("ตอบ", None, 5).unwrap()[0].reply,
+            Some(quote)
+        );
+
+        // One message, looked up in its own conversation only.
+        let id = MessageId([1; 16]);
+        assert_eq!(
+            db.message_in(ContactId(1), id).unwrap().unwrap().body,
+            "ก่อนรุ่น 4"
+        );
+        assert_eq!(db.message_in(ContactId(2), id).unwrap(), None);
+        assert_eq!(
+            db.message_in(ContactId(1), MessageId([9; 16])).unwrap(),
+            None
+        );
     }
 
     #[test]

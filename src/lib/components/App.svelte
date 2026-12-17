@@ -341,10 +341,10 @@
     if (selected !== null) sendFiles(selected, await pickFiles());
   }
 
-  async function send(text: string) {
+  async function send(text: string, replyTo?: string) {
     if (selected === null) return null;
     try {
-      const m = await call<Message>("send_text", { contact: selected, body: text });
+      const m = await call<Message>("send_text", { contact: selected, body: text, replyTo });
       if (m.contact === selected) messages = [...messages, m];
       loadContacts();
       return null;
