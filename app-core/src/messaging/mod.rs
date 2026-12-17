@@ -24,14 +24,15 @@ mod files_tests;
 
 pub use files::{RESUME_WINDOW, TransferInfo};
 pub use secret::{READ_TIME, SecretStore};
-pub use wire::{MAX_BODY_BYTES, MAX_QUOTE_CHARS, Wire, new_message_id};
+pub use wire::{MAX_BODY_BYTES, MAX_QUOTE_CHARS, REACTION_EMOJI, Wire, new_message_id};
 
 use crate::channel::{
-    Capabilities, Channel, ChannelError, ChannelReader, ChannelWriter, HANDSHAKE_TIMEOUT, PeerInfo,
+    Capabilities, Channel, ChannelError, ChannelReader, ChannelWriter, HANDSHAKE_TIMEOUT,
+    HandshakePayload, PeerInfo,
 };
 use crate::db::{
-    Database, DbError, Direction, MessageId, MessageStatus, QUEUE_EXPIRY_MS, StoredMessage,
-    StoredQuote, now_ms,
+    Database, DbError, Direction, MessageId, MessageStatus, QUEUE_EXPIRY_MS, Reactions,
+    StoredMessage, StoredQuote, now_ms,
 };
 use crate::discovery::{Discovery, may_connect};
 use crate::identity::{Identity, PublicId};
@@ -159,6 +160,15 @@ pub enum UiEvent {
     /// The away auto-reply was queued for someone who wrote to us. Shown in
     /// the chat like a message we sent; not something to notify about.
     AutoReplied(StoredMessage),
+    /// A reaction to message `id` changed: ours (`mine`) or the contact's.
+    /// `None` when it was taken back, or dropped because the contact's app
+    /// cannot receive it. Not something to notify about.
+    Reaction {
+        contact: ContactId,
+        id: MessageId,
+        mine: bool,
+        emoji: Option<String>,
+    },
     /// One of our messages changed status (delivered, read, failed).
     Status {
         contact: ContactId,
@@ -265,6 +275,10 @@ pub enum SendError {
     TooManyRecipients,
     #[error("no such message in this conversation")]
     UnknownMessage,
+    #[error("the contact's app does not support reactions")]
+    ReactionsUnsupported,
+    #[error("not one of the reactions offered")]
+    BadReaction,
     #[error(transparent)]
     Channel(#[from] ChannelError),
     #[error(transparent)]
@@ -331,6 +345,9 @@ struct Inner {
     flushing: Mutex<HashSet<ContactId>>,
     /// Queue worker threads still running.
     workers: AtomicUsize,
+    /// What we offer in handshakes: everything, except in tests that act
+    /// as an older build.
+    caps: Mutex<Capabilities>,
     #[cfg(test)]
     hook: Mutex<Option<files::Hook>>,
 }
@@ -397,6 +414,7 @@ impl Messenger {
             wake: Mutex::new(wake_tx),
             flushing: Mutex::new(HashSet::new()),
             workers: AtomicUsize::new(0),
+            caps: Mutex::new(Capabilities::ALL),
             #[cfg(test)]
             hook: Mutex::new(None),
         });
@@ -684,6 +702,46 @@ impl Messenger {
         let msg = self.inner.queue_message(to, body, false, Some(quote))?;
         self.inner.wake();
         Ok(msg)
+    }
+
+    /// React to message `id` (ours or theirs) with one of
+    /// [`REACTION_EMOJI`], replacing our earlier reaction; `None` takes it
+    /// back. Kept and sent like a message: now if the contact is reachable,
+    /// otherwise when they come back (only the latest state). Refused at
+    /// once when the contact is online with an app too old for reactions.
+    /// Returns the contact the message belongs to.
+    pub fn react(&self, id: MessageId, emoji: Option<&str>) -> Result<ContactId, SendError> {
+        if emoji.is_some_and(|e| !REACTION_EMOJI.contains(&e)) {
+            return Err(SendError::BadReaction);
+        }
+        let contact = lock(&self.inner.db)
+            .message(id)?
+            .ok_or(SendError::UnknownMessage)?
+            .contact;
+        let key = lock(&self.inner.book)
+            .get(contact)
+            .map(|c| c.key)
+            .ok_or(SendError::UnknownContact)?;
+        let too_old = lock(&self.inner.sessions).get(&key).is_some_and(|s| {
+            s.alive.load(Ordering::SeqCst) && !s.peer.negotiated.supports(Capabilities::REACTIONS)
+        });
+        if too_old {
+            return Err(SendError::ReactionsUnsupported);
+        }
+        lock(&self.inner.db).set_my_reaction(id, emoji)?;
+        self.inner.emit(UiEvent::Reaction {
+            contact,
+            id,
+            mine: true,
+            emoji: emoji.map(str::to_owned),
+        });
+        self.inner.wake();
+        Ok(contact)
+    }
+
+    /// The reactions in the conversation with `contact`, by message.
+    pub fn reactions(&self, contact: ContactId) -> Result<HashMap<MessageId, Reactions>, DbError> {
+        lock(&self.inner.db).reactions(contact)
     }
 
     /// Answer each person who writes (a message or a secret) once with
@@ -1026,10 +1084,44 @@ impl Inner {
         }
     }
 
-    /// Messages and file offers waiting for `id`.
+    /// Messages, reactions and file offers waiting for `id`.
     fn waiting_for(&self, id: ContactId) -> u32 {
         let db = lock(&self.db);
-        db.queued_count(id).unwrap_or(0) + db.waiting_files_count(id).unwrap_or(0)
+        db.queued_count(id).unwrap_or(0)
+            + db.pending_reaction_count(id).unwrap_or(0)
+            + db.waiting_files_count(id).unwrap_or(0)
+    }
+
+    /// Send our reactions waiting for `c`, after its messages (a reaction
+    /// may be to one of them). True when none is left. If `c`'s app is too
+    /// old for reactions, they are dropped, and the chat shows that.
+    fn flush_reactions(self: &Arc<Self>, c: &Contact) -> bool {
+        let pending = lock(&self.db).pending_reactions(c.id).unwrap_or_default();
+        for (id, emoji) in pending {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let wire = Wire::React {
+                id: id.0,
+                emoji: emoji.clone().unwrap_or_default(),
+            };
+            match self.deliver(c, &wire, Some(Capabilities::REACTIONS)) {
+                Ok(()) => {
+                    let _ = lock(&self.db).reaction_sent(id, emoji.as_deref());
+                }
+                Err(SendError::ReactionsUnsupported) => {
+                    let _ = lock(&self.db).drop_my_reaction(id);
+                    self.emit(UiEvent::Reaction {
+                        contact: c.id,
+                        id,
+                        mine: true,
+                        emoji: None,
+                    });
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Send `id`'s queued messages in order, stopping at the first failure so
@@ -1076,6 +1168,9 @@ impl Inner {
                 }
                 return false;
             }
+        }
+        if !self.flush_reactions(&c) {
+            return false;
         }
         // Files after the messages: those often say what the file is.
         self.flush_files(&c)
@@ -1173,6 +1268,8 @@ impl Inner {
             {
                 return Err(if cap == Capabilities::SECRET_MESSAGES {
                     SendError::SecretUnsupported
+                } else if cap == Capabilities::REACTIONS {
+                    SendError::ReactionsUnsupported
                 } else {
                     SendError::Unsupported
                 });
@@ -1217,7 +1314,7 @@ impl Inner {
             return Ok(s.clone());
         }
         let addr = self.dir.address(&c.key).ok_or(SendError::Offline)?;
-        match Channel::connect(addr, &self.me, Some(c.key)) {
+        match Channel::connect_with(addr, &self.me, &self.handshake(), Some(c.key)) {
             Ok(ch) => Ok(self.register(ch)),
             Err(ChannelError::KeyMismatch(m)) => {
                 // Someone else answered at the contact's address. If the real
@@ -1235,6 +1332,14 @@ impl Inner {
                 Err(SendError::Channel(ChannelError::KeyMismatch(m)))
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// What we tell peers in the handshake.
+    fn handshake(&self) -> HandshakePayload {
+        HandshakePayload {
+            capabilities: *lock(&self.caps),
+            ..HandshakePayload::ours(self.me.public())
         }
     }
 
@@ -1417,6 +1522,30 @@ impl Inner {
             | Wire::FilePause { .. }
             | Wire::FileResume { .. }
             | Wire::FileCancel { .. }) => self.file_wire(s, from, w),
+            Wire::React { id, emoji } => {
+                // Ours to show only: a known reaction, to a message of this
+                // conversation. Others (a newer build's emoji, another
+                // chat's message) are ignored.
+                let emoji = match emoji.as_str() {
+                    "" => None,
+                    e if REACTION_EMOJI.contains(&e) => Some(emoji),
+                    _ => return,
+                };
+                let id = MessageId(id);
+                let db = lock(&self.db);
+                if !matches!(db.message_in(from, id), Ok(Some(_))) {
+                    return;
+                }
+                if db.set_their_reaction(id, emoji.as_deref()).is_ok() {
+                    drop(db);
+                    self.emit(UiEvent::Reaction {
+                        contact: from,
+                        id,
+                        mine: false,
+                        emoji,
+                    });
+                }
+            }
             Wire::Unknown => {}
         }
     }
@@ -1475,7 +1604,7 @@ impl Inner {
     }
 
     fn accept(self: &Arc<Self>, stream: TcpStream) {
-        let Ok(mut ch) = Channel::accept(stream, &self.me) else {
+        let Ok(mut ch) = Channel::respond(stream, &self.me, &self.handshake()) else {
             return;
         };
         let key = ch.peer().key;

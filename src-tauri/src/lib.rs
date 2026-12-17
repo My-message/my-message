@@ -345,12 +345,42 @@ fn contacts(s: State<'_, Shared>) -> Res<Vec<Value>> {
 fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
     let c = core(&s)?;
     c.unlocked()?;
+    let contact = ContactId(contact);
+    let mut reactions = c.messenger.reactions(contact).map_err(err)?;
     Ok(c.messenger
-        .conversation(ContactId(contact))
+        .conversation(contact)
         .map_err(err)?
         .iter()
-        .map(message)
+        .map(|m| {
+            let mut v = message(m);
+            if let Some(r) = reactions.remove(&m.id) {
+                v["reactions"] = json!({ "mine": r.mine, "theirs": r.theirs });
+            }
+            v
+        })
         .collect())
+}
+
+/// React to a message with one of the offered emoji; none takes ours back.
+#[tauri::command]
+async fn react(app: AppHandle, id: String, emoji: Option<String>) -> Res<()> {
+    use app_core::messaging::SendError as E;
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let id = message_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .react(id, emoji.as_deref())
+            .map(|_| ())
+            .map_err(|e| match e {
+                E::UnknownMessage => "ไม่พบข้อความ".into(),
+                E::ReactionsUnsupported => "แอปของอีกฝ่ายยังไม่รองรับปฏิกิริยา".into(),
+                E::BadReaction => "ใช้ได้เฉพาะอีโมจิที่มีให้เลือก".into(),
+                other => send_error(other),
+            })
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -1279,6 +1309,14 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                 }
                 // Ours: into the chat like a message we sent, no notification.
                 UiEvent::AutoReplied(m) => json!({ "kind": "message", "message": message(m) }),
+                // Never notified, and never counted as unread.
+                UiEvent::Reaction {
+                    contact,
+                    id,
+                    mine,
+                    emoji,
+                } => json!({ "kind": "reaction", "contact": contact.0,
+                    "id": id.to_ulid_string(), "mine": mine, "emoji": emoji }),
                 UiEvent::Status {
                     contact,
                     id,
@@ -1512,6 +1550,7 @@ pub fn run() {
             contacts,
             conversation,
             send_text,
+            react,
             send_text_many,
             send_files_many,
             send_pasted_image,

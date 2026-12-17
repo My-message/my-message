@@ -11,6 +11,7 @@
     collisionName = null,
     dropping = false,
     send,
+    react,
     sendSecret,
     attach,
     verify,
@@ -30,6 +31,8 @@
     dropping?: boolean;
     /** Send text, as a reply to `replyTo` when given. */
     send: (text: string, replyTo?: string) => Promise<string | null>;
+    /** React to a message with an emoji; `null` takes ours back. */
+    react: (id: string, emoji: string | null) => Promise<string | null>;
     sendSecret: (text: string) => Promise<string | null>;
     attach: () => void;
     verify: () => void;
@@ -161,9 +164,36 @@
     tick().then(() => input?.focus());
   }
 
+  // Reactions: the six offered, and the message whose picker is open.
+  const EMOJI = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+  let picking = $state<string | null>(null);
+
+  async function choose(m: Message, emoji: string | null) {
+    const back = document.querySelector<HTMLElement>(`li[data-id="${m.id}"] .react`);
+    picking = null;
+    back?.focus();
+    error = "";
+    const r = await react(m.id, emoji);
+    if (r) error = r;
+  }
+
+  function closePicker(e: KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = picking;
+    picking = null;
+    document.querySelector<HTMLElement>(`li[data-id="${id}"] .react`)?.focus();
+  }
+
+  // A click anywhere but the picker or its button closes it.
+  function outside(e: PointerEvent) {
+    if (picking && !(e.target as Element | null)?.closest?.(".picker, .react")) picking = null;
+  }
+
   // A secret answers nothing: secret mode drops the reply.
   $effect(() => {
-    if (secretMode) untrack(() => (replyTo = null));
+    if (secretMode) untrack(() => ((replyTo = null), (picking = null)));
   });
   let list: HTMLElement | undefined = $state();
   let input: HTMLInputElement | undefined = $state();
@@ -314,6 +344,7 @@
     pinned = false;
     flash = null;
     replyTo = null;
+    picking = null;
     untrack(() => {
       dropPasted();
       if (finding) {
@@ -349,7 +380,7 @@
   const statusText = { queued: "รอส่ง", sent: "ส่งแล้ว", delivered: "ถึงแล้ว", read: "อ่านแล้ว", failed: "ส่งไม่สำเร็จ" };
 </script>
 
-<svelte:window onkeydown={windowKey} />
+<svelte:window onkeydown={windowKey} onpointerdown={outside} />
 
 <section class="chat" class:dropping data-drop-contact={contact.id} aria-label="ห้องแชทกับ {contact.name}">
   <header>
@@ -457,7 +488,7 @@
         </li>
       {:else}
       {@const m = r.m}
-      <li class:me={m.outgoing} class:flash={flash === m.id} data-id={m.id}>
+      <li class:me={m.outgoing} class:flash={flash === m.id} class:picking={picking === m.id} data-id={m.id}>
         {#if m.secret && !m.outgoing}
           <SecretCard id={m.id} from={contact.name} gone={m.status === "read"} />
         {:else if m.secret}
@@ -491,6 +522,12 @@
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
             {#if canQuote(m) && !secretMode && !keyChanged}
               <button type="button" class="link reply" aria-label="ตอบกลับข้อความนี้" onclick={() => startReply(m)}>ตอบกลับ</button>
+              <button
+                type="button"
+                class="link reply react"
+                aria-label="แสดงความรู้สึกต่อข้อความนี้"
+                aria-expanded={picking === m.id}
+                onclick={() => (picking = picking === m.id ? null : m.id)}>แสดงความรู้สึก</button>
             {/if}
             {#if m.outgoing && m.status === "queued"}
               <button type="button" class="link" aria-label="ยกเลิกข้อความที่รอส่ง" onclick={() => cancel(m.id)}>ยกเลิก</button>
@@ -498,6 +535,26 @@
               <button type="button" class="link" aria-label="ส่งข้อความนี้ใหม่" onclick={() => retry(m.id)}>ส่งใหม่</button>
             {/if}
           </span>
+          {#if picking === m.id}
+            <!-- Esc anywhere in the group closes it. -->
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div class="picker" role="group" aria-label="เลือกความรู้สึก" onkeydown={closePicker}>
+              {#each EMOJI as e (e)}
+                {@const on = m.reactions?.mine === e}
+                <button type="button" aria-pressed={on} aria-label={e} onclick={() => choose(m, on ? null : e)}>{e}</button>
+              {/each}
+            </div>
+          {/if}
+          {#if m.reactions?.mine || m.reactions?.theirs}
+            <div class="chips">
+              {#if m.reactions.mine}
+                <button type="button" class="chip mine" aria-label="ความรู้สึกของคุณ {m.reactions.mine} กดเพื่อเอาออก" onclick={() => choose(m, null)}>{m.reactions.mine} คุณ</button>
+              {/if}
+              {#if m.reactions.theirs}
+                <span class="chip">{m.reactions.theirs} {contact.name}</span>
+              {/if}
+            </div>
+          {/if}
         {/if}
       </li>
       {/if}
@@ -784,8 +841,61 @@
     opacity: 0;
   }
   .msgs li:hover .reply,
-  .msgs li:focus-within .reply {
+  .msgs li:focus-within .reply,
+  .msgs li.picking .reply {
     opacity: 1;
+  }
+  .picker {
+    display: flex;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--line2);
+    border-radius: 999px;
+    background: var(--card);
+  }
+  .picker button {
+    width: 34px;
+    height: 34px;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    font-size: 18px;
+    cursor: pointer;
+  }
+  .picker button:hover,
+  .picker button[aria-pressed="true"] {
+    background: var(--raised);
+  }
+  .picker button[aria-pressed="true"] {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .picker button:focus-visible,
+  .chip.mine:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border: 1px solid var(--line2);
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--soft);
+    font: inherit;
+    font-size: 12px;
+  }
+  .chip.mine {
+    border-color: var(--accent);
+    color: var(--text, inherit);
+    cursor: pointer;
   }
   .quote {
     display: flex;

@@ -113,8 +113,19 @@ impl Channel {
         me: &Identity,
         expected: Option<PublicId>,
     ) -> Result<Self, ChannelError> {
+        Self::connect_with(addr, me, &HandshakePayload::ours(me.public()), expected)
+    }
+
+    /// [`Channel::connect`] offering `ours` (tests use it to act as an
+    /// older build).
+    pub fn connect_with(
+        addr: SocketAddr,
+        me: &Identity,
+        ours: &HandshakePayload,
+        expected: Option<PublicId>,
+    ) -> Result<Self, ChannelError> {
         let stream = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)?;
-        Self::initiate(stream, me, &HandshakePayload::ours(me.public()), expected)
+        Self::initiate(stream, me, ours, expected)
     }
 
     /// Run the initiator side on an already connected stream.

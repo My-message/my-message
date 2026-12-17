@@ -27,8 +27,11 @@ impl Capabilities {
     pub const SECRET_MESSAGES: Self = Self(1 << 0);
     pub const FILE_TRANSFER: Self = Self(1 << 1);
     pub const AVATARS: Self = Self(1 << 2);
+    /// Emoji reactions to messages (`Wire::React`).
+    pub const REACTIONS: Self = Self(1 << 3);
     /// Everything this build supports.
-    pub const ALL: Self = Self(Self::SECRET_MESSAGES.0 | Self::FILE_TRANSFER.0 | Self::AVATARS.0);
+    pub const ALL: Self =
+        Self(Self::SECRET_MESSAGES.0 | Self::FILE_TRANSFER.0 | Self::AVATARS.0 | Self::REACTIONS.0);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

@@ -82,12 +82,17 @@ const chats: Record<number, any[]> = {
   2: [msg(2, false, "สวัสดีครับ ลองแอปใหม่อยู่", 40), msg(2, true, "เห็นแล้วครับ ขึ้นในเรดาร์เลย", 39)],
   3: [msg(3, false, "ไฟล์แบนเนอร์อยู่ในโฟลเดอร์กลางนะ", 1500)],
   4: [msg(4, false, "ประชุมบ่ายสองย้ายไปห้อง 3 นะคะ", 300)],
+  5: [msg(5, false, "เครื่องผมยังใช้แอปรุ่นเก่าอยู่ครับ", 90)],
   6: [
     msg(6, true, "ของที่ฝากไว้เมื่อวานส่งรึยังครับ", 60 * 24 * 8, "failed"),
     msg(6, true, "พรุ่งนี้เช้าเข้าออฟฟิศไหมครับ", 20, "queued"),
   ],
 };
 contacts[5].pending = 1;
+// สมหญิง liked our answer. ธนา's app is from before reactions.
+(chats[1][1] as any).reactions = { mine: null, theirs: "👍" };
+const OLD_APP = new Set([5]);
+const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 // Older history with สมหญิง, so search has something to jump back to. Three
 // of these mention ลิงก์; the oldest has an order number.
@@ -258,6 +263,17 @@ const handlers: Record<string, (a: any) => any> = {
       }, 600);
     }
     return m;
+  },
+  react: (a) => {
+    if (a.emoji != null && !REACTIONS.includes(a.emoji)) throw "ใช้ได้เฉพาะอีโมจิที่มีให้เลือก";
+    const m = Object.values(chats)
+      .flat()
+      .find((m) => m.id === a.id && !m.secret);
+    if (!m) throw "ไม่พบข้อความ";
+    if (OLD_APP.has(m.contact)) throw "แอปของอีกฝ่ายยังไม่รองรับปฏิกิริยา";
+    m.reactions = { mine: a.emoji ?? null, theirs: m.reactions?.theirs ?? null };
+    setTimeout(() => emit("core", { kind: "reaction", contact: m.contact, id: m.id, mine: true, emoji: a.emoji ?? null }), 0);
+    return null;
   },
   send_text_many: (a) =>
     (a.contacts as number[]).map((contact) => {

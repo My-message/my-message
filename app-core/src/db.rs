@@ -27,7 +27,7 @@ pub fn keychain_store() -> KeychainStore {
 }
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -152,6 +152,13 @@ pub struct StoredQuote {
     pub mine: bool,
     /// The start of the quoted message, as the reply carried it.
     pub text: String,
+}
+
+/// The reactions shown under one message: ours and the contact's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reactions {
+    pub mine: Option<String>,
+    pub theirs: Option<String>,
 }
 
 /// State of a file offer waiting for an offline recipient.
@@ -300,6 +307,9 @@ impl Database {
         }
         if found < 4 {
             self.conn.execute_batch(SCHEMA_V4)?;
+        }
+        if found < 5 {
+            self.conn.execute_batch(SCHEMA_V5)?;
         }
         Ok(())
     }
@@ -450,12 +460,16 @@ impl Database {
         )?)
     }
 
-    /// Contacts that have queued messages or waiting file offers.
+    /// Contacts that have queued messages, waiting file offers or
+    /// reactions not yet sent.
     pub fn contacts_with_queue(&self) -> Result<Vec<ContactId>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT peer_id FROM messages WHERE outgoing = 1 AND status = ?1
              UNION
              SELECT peer_id FROM outbox_files WHERE status = ?2
+             UNION
+             SELECT m.peer_id FROM reactions r JOIN messages m ON m.id = r.message_id
+             WHERE r.mine = 1 AND r.pending = 1
              ORDER BY 1",
         )?;
         let rows = stmt.query_map(
@@ -715,6 +729,136 @@ impl Database {
             }
             false
         })
+    }
+
+    /// One message, whichever conversation it is in, if it is stored.
+    pub fn message(&self, id: MessageId) -> Result<Option<StoredMessage>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id.0.as_slice()], message_row)?;
+        rows.next().map(|r| stored_message(r?)).transpose()
+    }
+
+    // ----- reactions ---------------------------------------------------
+
+    /// Set our reaction to `id` (`None` takes it back), to be sent: the row
+    /// stays pending until [`Database::reaction_sent`]. A taken-back
+    /// reaction is kept as NULL until the contact has been told.
+    pub fn set_my_reaction(&self, id: MessageId, emoji: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO reactions (message_id, mine, emoji, pending) VALUES (?1, 1, ?2, 1)
+             ON CONFLICT (message_id, mine) DO UPDATE SET emoji = excluded.emoji, pending = 1",
+            params![id.0.as_slice(), emoji],
+        )?;
+        Ok(())
+    }
+
+    /// The contact's reaction to `id` arrived (`None`: they took it back).
+    pub fn set_their_reaction(&self, id: MessageId, emoji: Option<&str>) -> Result<(), DbError> {
+        match emoji {
+            Some(e) => self.conn.execute(
+                "INSERT INTO reactions (message_id, mine, emoji) VALUES (?1, 0, ?2)
+                 ON CONFLICT (message_id, mine) DO UPDATE SET emoji = excluded.emoji",
+                params![id.0.as_slice(), e],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM reactions WHERE message_id = ?1 AND mine = 0",
+                params![id.0.as_slice()],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// The reactions shown in the conversation with `contact`, by message.
+    pub fn reactions(
+        &self,
+        contact: ContactId,
+    ) -> Result<std::collections::HashMap<MessageId, Reactions>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.message_id, r.mine, r.emoji FROM reactions r
+             JOIN messages m ON m.id = r.message_id
+             WHERE m.peer_id = ?1 AND r.emoji IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([contact.0 as i64], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::<MessageId, Reactions>::new();
+        for row in rows {
+            let (id, mine, emoji) = row?;
+            let id = MessageId(id.try_into().map_err(|_| DbError::Corrupt("reactions"))?);
+            let e = out.entry(id).or_default();
+            if mine {
+                e.mine = Some(emoji);
+            } else {
+                e.theirs = Some(emoji);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Our reactions not yet sent to `contact`: message and latest state.
+    pub fn pending_reactions(
+        &self,
+        contact: ContactId,
+    ) -> Result<Vec<(MessageId, Option<String>)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.message_id, r.emoji FROM reactions r
+             JOIN messages m ON m.id = r.message_id
+             WHERE m.peer_id = ?1 AND r.mine = 1 AND r.pending = 1
+             ORDER BY m.created_at, m.id",
+        )?;
+        let rows = stmt.query_map([contact.0 as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        rows.map(|row| {
+            let (id, emoji) = row?;
+            Ok((
+                MessageId(id.try_into().map_err(|_| DbError::Corrupt("reactions"))?),
+                emoji,
+            ))
+        })
+        .collect()
+    }
+
+    /// How many of our reactions wait to be sent to `contact`.
+    pub fn pending_reaction_count(&self, contact: ContactId) -> Result<u32, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM reactions r JOIN messages m ON m.id = r.message_id
+             WHERE m.peer_id = ?1 AND r.mine = 1 AND r.pending = 1",
+            [contact.0 as i64],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Our reaction to `id` went out as `emoji`. Still pending if it was
+    /// changed meanwhile (the newer one goes out next); forgotten if it was
+    /// a taken-back reaction.
+    pub fn reaction_sent(&self, id: MessageId, emoji: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE reactions SET pending = 0 WHERE message_id = ?1 AND mine = 1 AND emoji IS ?2",
+            params![id.0.as_slice(), emoji],
+        )?;
+        self.conn.execute(
+            "DELETE FROM reactions
+             WHERE message_id = ?1 AND mine = 1 AND emoji IS NULL AND pending = 0",
+            params![id.0.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget our reaction to `id` (the contact cannot receive it).
+    pub fn drop_my_reaction(&self, id: MessageId) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM reactions WHERE message_id = ?1 AND mine = 1",
+            params![id.0.as_slice()],
+        )?;
+        Ok(())
     }
 
     /// One message of the conversation with `contact`, if it is stored.
@@ -1023,6 +1167,21 @@ PRAGMA user_version = 4;
 COMMIT;
 ";
 
+/// Version 5: reactions, one per side per message, gone with the message.
+/// `emoji` NULL with `pending` 1: we took ours back but have not told yet.
+const SCHEMA_V5: &str = "
+BEGIN;
+CREATE TABLE reactions (
+    message_id  BLOB    NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    mine        INTEGER NOT NULL,           -- 1 ours, 0 the contact's
+    emoji       TEXT,
+    pending     INTEGER NOT NULL DEFAULT 0, -- ours, not yet sent
+    PRIMARY KEY (message_id, mine)
+) WITHOUT ROWID;
+PRAGMA user_version = 5;
+COMMIT;
+";
+
 fn encode_trust(s: &TrustState) -> (i64, Option<PublicId>, Option<i64>) {
     match s {
         TrustState::New => (0, None, None),
@@ -1259,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_has_the_five_tables() {
+    fn schema_has_the_six_tables() {
         let t = TempDb::new("schema");
         let db = Database::open(&t.path(), &MemoryStore::default()).unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
@@ -1274,7 +1433,14 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["messages", "outbox_files", "peers", "settings", "transfers"]
+            [
+                "messages",
+                "outbox_files",
+                "peers",
+                "reactions",
+                "settings",
+                "transfers"
+            ]
         );
     }
 
@@ -1870,7 +2036,7 @@ mod tests {
             insert_old_message(&db, "ก่อนรุ่น 4");
         }
         let db = Database::open_with_key(&t.path(), &key).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let old = &db.conversation(ContactId(1)).unwrap()[0];
         assert_eq!(old.body, "ก่อนรุ่น 4");
         assert_eq!(old.reply, None);
@@ -1905,6 +2071,104 @@ mod tests {
             db.message_in(ContactId(1), MessageId([9; 16])).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_version_4_database_upgrades_to_5_and_keeps_one_reaction_per_side() {
+        let t = TempDb::new("upgrade-5");
+        let key = [6; KEY_LEN];
+        {
+            std::fs::create_dir_all(t.path().parent().unwrap()).unwrap();
+            let conn = Connection::open(t.path()).unwrap();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+                .unwrap();
+            for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4] {
+                conn.execute_batch(s).unwrap();
+            }
+            let db = Database { conn };
+            db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+            db.save_contact(&contact(2, TrustState::Verified)).unwrap();
+            insert_old_message(&db, "ก่อนรุ่น 5");
+        }
+        let db = Database::open_with_key(&t.path(), &key).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+        let (a, b) = (ContactId(1), ContactId(2));
+        let first = MessageId([1; 16]);
+        assert_eq!(db.message(first).unwrap().unwrap().body, "ก่อนรุ่น 5");
+        assert_eq!(db.message(MessageId([9; 16])).unwrap(), None);
+        db.insert_message(&msg(2, a, 20, "สอง")).unwrap();
+        db.insert_message(&msg(3, b, 30, "แชทอื่น")).unwrap();
+        let second = MessageId([2; 16]);
+        let shown = |c| db.reactions(c).unwrap();
+        let r = |mine: Option<&str>, theirs: Option<&str>| Reactions {
+            mine: mine.map(Into::into),
+            theirs: theirs.map(Into::into),
+        };
+
+        // Ours waits to be sent; a new pick replaces it.
+        db.set_my_reaction(first, Some("👍")).unwrap();
+        db.set_my_reaction(first, Some("❤️")).unwrap();
+        db.set_their_reaction(first, Some("😂")).unwrap();
+        assert_eq!(shown(a)[&first], r(Some("❤️"), Some("😂")));
+        assert!(shown(b).is_empty());
+        assert_eq!(
+            db.pending_reactions(a).unwrap(),
+            [(first, Some("❤️".into()))]
+        );
+        assert_eq!(db.pending_reaction_count(a).unwrap(), 1);
+        assert_eq!(db.pending_reaction_count(b).unwrap(), 0);
+        assert_eq!(db.contacts_with_queue().unwrap(), [a]);
+
+        // Sent as 👍 but changed to ❤️ meanwhile: ❤️ still goes out.
+        db.reaction_sent(first, Some("👍")).unwrap();
+        assert_eq!(db.pending_reaction_count(a).unwrap(), 1);
+        db.reaction_sent(first, Some("❤️")).unwrap();
+        assert!(db.pending_reactions(a).unwrap().is_empty());
+        assert!(db.contacts_with_queue().unwrap().is_empty());
+        assert_eq!(shown(a)[&first], r(Some("❤️"), Some("😂")));
+
+        // Taken back: hidden at once, told later, then forgotten.
+        db.set_my_reaction(first, None).unwrap();
+        assert_eq!(shown(a)[&first], r(None, Some("😂")));
+        assert_eq!(db.pending_reactions(a).unwrap(), [(first, None)]);
+        db.reaction_sent(first, None).unwrap();
+        assert!(db.pending_reactions(a).unwrap().is_empty());
+        db.set_their_reaction(first, None).unwrap();
+        assert!(shown(a).is_empty());
+
+        // A reaction goes with its message, and with the contact.
+        db.set_my_reaction(second, Some("🙏")).unwrap();
+        db.set_their_reaction(second, Some("😮")).unwrap();
+        db.drop_my_reaction(second).unwrap();
+        assert_eq!(shown(a)[&second], r(None, Some("😮")));
+        db.set_their_reaction(first, Some("😢")).unwrap();
+        db.purge_expired(0).unwrap(); // retention off: nothing goes
+        db.set_retention_days(Some(1)).unwrap();
+        db.conn
+            .execute(
+                "UPDATE messages SET created_at = 0 WHERE id = ?1",
+                [second.0.as_slice()],
+            )
+            .unwrap();
+        db.purge_expired(MS_PER_DAY * 2).unwrap();
+        let left: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM reactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "both messages of contact 1 were older than a day");
+        db.insert_message(&msg(4, b, MS_PER_DAY * 2, "ใหม่"))
+            .unwrap();
+        db.set_their_reaction(MessageId([4; 16]), Some("👍"))
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM peers WHERE id = 2", [])
+            .unwrap();
+        let left: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM reactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

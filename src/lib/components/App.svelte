@@ -146,6 +146,14 @@
             }
             loadContacts();
             break;
+          // A reaction is never notified and never counted as unread.
+          case "reaction":
+            messages = messages.map((m) =>
+              m.id === p.id
+                ? { ...m, reactions: { mine: null, theirs: null, ...m.reactions, [p.mine ? "mine" : "theirs"]: p.emoji } }
+                : m,
+            );
+            break;
           case "status":
             messages = messages.map((m) => (m.id === p.id ? { ...m, status: p.status } : m));
             secrets = Object.fromEntries(
@@ -353,6 +361,16 @@
     }
   }
 
+  /** React to a message; `null` takes ours back. The event shows it. */
+  async function react(id: string, emoji: string | null) {
+    try {
+      await call("react", { id, emoji });
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
   async function cancelMessage(id: string) {
     try {
       await call("cancel_message", { id });
@@ -492,6 +510,7 @@
         {collisionName}
         dropping={dropTarget === current.id}
         {send}
+        {react}
         {sendSecret}
         {attach}
         verify={() => openVerify(current!.id)}

@@ -1048,3 +1048,172 @@ fn a_reply_queued_while_they_are_offline_arrives_with_its_quote() {
     let got = at_b.iter().find(|m| m.id == r.id).unwrap();
     assert_eq!(quote(got), (question.id, true, "พรุ่งนี้ว่างไหม"));
 }
+
+// ----- reactions -----------------------------------------------------------
+
+/// The next reaction event at `n`: (message, mine, emoji).
+fn next_reaction(n: &Node) -> (MessageId, bool, Option<String>) {
+    match n.wait(SEC * 5, |e| matches!(e, UiEvent::Reaction { .. })) {
+        Some(UiEvent::Reaction {
+            id, mine, emoji, ..
+        }) => (id, mine, emoji),
+        _ => panic!("no reaction arrived"),
+    }
+}
+
+fn shown(n: &Node, contact: ContactId, id: MessageId) -> (Option<String>, Option<String>) {
+    let r =
+        n.m.reactions(contact)
+            .unwrap()
+            .remove(&id)
+            .unwrap_or_default();
+    (r.mine, r.theirs)
+}
+
+fn s(e: &str) -> Option<String> {
+    Some(e.into())
+}
+
+/// A node whose app is from before reactions.
+fn old_node(name: &str) -> Node {
+    let n = node(name);
+    let mut caps = lock(&n.m.inner.caps);
+    *caps = Capabilities(Capabilities::ALL.0 & !Capabilities::REACTIONS.0);
+    drop(caps);
+    n
+}
+
+#[test]
+fn reactions_show_on_both_sides_change_and_can_be_taken_back() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let m = b.m.send_text(a_at_b, "ประชุมบ่ายสามนะคะ").unwrap();
+    next_message(&a);
+
+    // a reacts to b's message; b sees it, and nothing is notified as a message.
+    assert_eq!(a.m.react(m.id, Some("👍")).unwrap(), b_at_a);
+    assert_eq!(next_reaction(&a), (m.id, true, s("👍")));
+    assert_eq!(next_reaction(&b), (m.id, false, s("👍")));
+    assert_eq!(shown(&b, a_at_b, m.id), (None, s("👍")));
+
+    // A new pick replaces the old one.
+    a.m.react(m.id, Some("❤️")).unwrap();
+    assert_eq!(next_reaction(&a), (m.id, true, s("❤️")));
+    assert_eq!(next_reaction(&b), (m.id, false, s("❤️")));
+
+    // b reacts to its own message too: one each, side by side.
+    b.m.react(m.id, Some("😂")).unwrap();
+    assert_eq!(next_reaction(&b), (m.id, true, s("😂")));
+    assert_eq!(next_reaction(&a), (m.id, false, s("😂")));
+    assert_eq!(shown(&a, b_at_a, m.id), (s("❤️"), s("😂")));
+    assert_eq!(shown(&b, a_at_b, m.id), (s("😂"), s("❤️")));
+
+    // Taken back.
+    a.m.react(m.id, None).unwrap();
+    assert_eq!(next_reaction(&b), (m.id, false, None));
+    assert_eq!(shown(&b, a_at_b, m.id), (s("😂"), None));
+    assert_eq!(shown(&a, b_at_a, m.id), (None, s("😂")));
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::Message(_)))
+            .is_none(),
+        "a reaction is not a message"
+    );
+    // Kept when the app opens again.
+    assert_eq!(b.m.conversation(a_at_b).unwrap().len(), 1);
+}
+
+#[test]
+fn reactions_outside_the_set_or_the_chat_are_refused_and_ignored() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let c = node("c");
+    let c_at_b = b.sees(&c, "Kamon");
+    let mine = a.m.send_text(b_at_a, "สวัสดีครับ").unwrap();
+    next_message(&b);
+    let elsewhere = b.m.send_text(c_at_b, "เรื่องของกมล").unwrap();
+
+    assert!(matches!(
+        a.m.react(mine.id, Some("🤖")),
+        Err(SendError::BadReaction)
+    ));
+    assert!(matches!(
+        a.m.react(MessageId([9; 16]), Some("👍")),
+        Err(SendError::UnknownMessage)
+    ));
+
+    // A peer that sends them anyway: a foreign emoji, another chat's message.
+    let to_b = a.m.contact(b_at_a).unwrap();
+    for w in [
+        Wire::React {
+            id: mine.id.0,
+            emoji: "🤖".into(),
+        },
+        Wire::React {
+            id: elsewhere.id.0,
+            emoji: "👍".into(),
+        },
+        Wire::React {
+            id: mine.id.0,
+            emoji: "🙏".into(),
+        },
+    ] {
+        a.m.inner.deliver(&to_b, &w, None).unwrap();
+    }
+    assert_eq!(next_reaction(&b), (mine.id, false, s("🙏")));
+    assert_eq!(shown(&b, a_at_b, mine.id), (None, s("🙏")));
+    assert!(b.m.reactions(c_at_b).unwrap().is_empty());
+}
+
+#[test]
+fn reactions_made_offline_send_only_the_latest_state() {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let m = b.m.send_text(a_at_b, "ส่งงานแล้วนะ").unwrap();
+    next_message(&a);
+    go_offline(&a, &b);
+    for e in [Some("👍"), Some("❤️"), None, Some("😮")] {
+        a.m.react(m.id, e).unwrap();
+    }
+    // Shown at once on our side.
+    assert_eq!(shown(&a, b_at_a, m.id), (s("😮"), None));
+    b.drain();
+    come_back(&a, &b);
+    assert_eq!(next_reaction(&b), (m.id, false, s("😮")));
+    assert!(
+        b.wait(SEC, |e| matches!(e, UiEvent::Reaction { .. }))
+            .is_none(),
+        "only the latest state is sent"
+    );
+    assert_eq!(
+        lock(&a.m.inner.db).pending_reaction_count(b_at_a).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn an_older_app_online_is_refused_and_one_offline_drops_the_reaction() {
+    let (a, b) = (node("a"), old_node("b"));
+    let b_at_a = a.sees(&b, "Somying");
+    let a_at_b = b.sees(&a, "Somchai");
+    a.drain();
+    let m = b.m.send_text(a_at_b, "เครื่องผมยังรุ่นเก่า").unwrap();
+    next_message(&a);
+
+    // Online with an old app: refused, nothing kept.
+    assert!(matches!(
+        a.m.react(m.id, Some("👍")),
+        Err(SendError::ReactionsUnsupported)
+    ));
+    assert!(a.m.reactions(b_at_a).unwrap().is_empty());
+
+    // Made while they were away: dropped when they come back old, and the
+    // chat is told.
+    go_offline(&a, &b);
+    a.m.inner.drop_session(&b.key);
+    a.m.react(m.id, Some("❤️")).unwrap();
+    assert_eq!(next_reaction(&a), (m.id, true, s("❤️")));
+    come_back(&a, &b);
+    assert_eq!(next_reaction(&a), (m.id, true, None));
+    assert!(a.m.reactions(b_at_a).unwrap().is_empty());
+    assert_eq!(
+        lock(&a.m.inner.db).pending_reaction_count(b_at_a).unwrap(),
+        0
+    );
+}

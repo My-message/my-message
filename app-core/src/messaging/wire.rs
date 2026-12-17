@@ -19,6 +19,12 @@ pub const MAX_QUOTE_CHARS: usize = 200;
 /// Longest quoted text accepted, in bytes: 200 characters of up to 4 bytes.
 pub const MAX_QUOTE_BYTES: usize = 800;
 
+/// The reactions this build offers and shows, in picker order. Others that
+/// arrive (from a newer build) are ignored.
+pub const REACTION_EMOJI: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// Longest reaction accepted, in bytes.
+pub const MAX_REACTION_BYTES: usize = 32;
+
 /// What a reply answers, as the sender sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quote {
@@ -141,6 +147,13 @@ pub enum Wire {
     FileCancel {
         id: [u8; 16],
     },
+    /// The sender's reaction to message `id` (theirs or ours), replacing any
+    /// earlier one; empty when they took it back. Only the latest state is
+    /// sent.
+    React {
+        id: [u8; 16],
+        emoji: String,
+    },
     /// A type from a newer build.
     #[serde(other)]
     Unknown,
@@ -176,6 +189,9 @@ impl Wire {
                 Err(WireError::TooLong)
             }
             Wire::AckRead { ids } if ids.len() > MAX_READ_IDS => Err(WireError::TooLong),
+            Wire::React { emoji, .. } if emoji.len() > MAX_REACTION_BYTES => {
+                Err(WireError::TooLong)
+            }
             Wire::FileOffer { entries, .. }
                 if entries.len() > MAX_ENTRIES
                     || entries.iter().any(|e| e.path.len() > MAX_PATH_BYTES) =>
@@ -270,6 +286,14 @@ mod tests {
             Wire::Avatar {
                 hash: [9; 32],
                 data: vec![1, 2, 3],
+            },
+            Wire::React {
+                id: [1; 16],
+                emoji: "👍".into(),
+            },
+            Wire::React {
+                id: [1; 16],
+                emoji: String::new(),
             },
         ];
         for w in all {
@@ -368,6 +392,18 @@ mod tests {
             Wire::decode(&reply("x".repeat(MAX_QUOTE_BYTES + 1)).encode()),
             Err(WireError::TooLong)
         ));
+    }
+
+    #[test]
+    fn reactions_are_a_capability_and_long_ones_are_rejected() {
+        use crate::channel::Capabilities;
+        assert!(Capabilities::ALL.contains(Capabilities::REACTIONS));
+        assert!(REACTION_EMOJI.iter().all(|e| e.len() <= MAX_REACTION_BYTES));
+        let long = Wire::React {
+            id: [1; 16],
+            emoji: "x".repeat(MAX_REACTION_BYTES + 1),
+        };
+        assert_eq!(Wire::decode(&long.encode()), Err(WireError::TooLong));
     }
 
     #[test]
