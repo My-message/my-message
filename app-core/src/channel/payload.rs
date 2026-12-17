@@ -31,13 +31,16 @@ impl Capabilities {
     pub const REACTIONS: Self = Self(1 << 3);
     /// "Typing…" (`Wire::Typing`).
     pub const TYPING: Self = Self(1 << 4);
+    /// Editing and unsending sent messages (`Wire::Edit`, `Wire::Unsend`).
+    pub const EDITS: Self = Self(1 << 5);
     /// Everything this build supports.
     pub const ALL: Self = Self(
         Self::SECRET_MESSAGES.0
             | Self::FILE_TRANSFER.0
             | Self::AVATARS.0
             | Self::REACTIONS.0
-            | Self::TYPING.0,
+            | Self::TYPING.0
+            | Self::EDITS.0,
     );
 
     pub fn contains(self, other: Self) -> bool {

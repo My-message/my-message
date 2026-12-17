@@ -157,6 +157,11 @@
           case "typing":
             setTyping(p.contact, p.typing);
             break;
+          // Edited or unsent: replaced in place, never notified.
+          case "changed":
+            messages = messages.map((m) => (m.id === p.message.id ? { ...p.message, reactions: p.message.unsent ? null : m.reactions } : m));
+            loadContacts();
+            break;
           case "message":
             if (!p.message.outgoing) setTyping(p.message.contact, false);
             if (p.message.contact === selected) {
@@ -380,6 +385,17 @@
     }
   }
 
+  /** Edit or unsend one of our messages: null, or what went wrong. */
+  async function change(id: string, body: string | null) {
+    try {
+      const m = body === null ? await call<Message>("unsend_message", { id }) : await call<Message>("edit_message", { id, body });
+      messages = messages.map((x) => (x.id === id ? { ...m, reactions: m.unsent ? null : x.reactions } : x));
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
   /** React to a message; `null` takes ours back. The event shows it. */
   async function react(id: string, emoji: string | null) {
     try {
@@ -530,6 +546,7 @@
         dropping={dropTarget === current.id}
         {send}
         {react}
+        {change}
         typing={!!typing[current.id]}
         {sendSecret}
         {attach}

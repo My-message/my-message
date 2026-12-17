@@ -154,6 +154,18 @@ pub enum Wire {
         id: [u8; 16],
         emoji: String,
     },
+    /// The sender changed the text of their message `id` at `at` (ms, by
+    /// their clock). Only the latest edit is sent.
+    Edit {
+        id: [u8; 16],
+        body: String,
+        at: i64,
+    },
+    /// The sender took back their message `id` at `at`. Final.
+    Unsend {
+        id: [u8; 16],
+        at: i64,
+    },
     /// The sender is typing to us (repeated while they type) or stopped.
     /// Live only: never stored or queued.
     Typing {
@@ -187,8 +199,13 @@ impl Wire {
         let w: Wire =
             ciborium::from_reader(bytes).map_err(|e| WireError::Malformed(e.to_string()))?;
         match &w {
-            Wire::Msg { body, .. } | Wire::Secret { body, .. } if body.len() > MAX_BODY_BYTES => {
+            Wire::Msg { body, .. } | Wire::Secret { body, .. } | Wire::Edit { body, .. }
+                if body.len() > MAX_BODY_BYTES =>
+            {
                 Err(WireError::TooLong)
+            }
+            Wire::Edit { body, .. } if body.trim().is_empty() => {
+                Err(WireError::Malformed("empty edit".into()))
             }
             Wire::Msg { reply: Some(q), .. } if q.text.len() > MAX_QUOTE_BYTES => {
                 Err(WireError::TooLong)
@@ -302,6 +319,15 @@ mod tests {
             },
             Wire::Typing { typing: true },
             Wire::Typing { typing: false },
+            Wire::Edit {
+                id: [1; 16],
+                body: "ประชุม 15.00".into(),
+                at: 9,
+            },
+            Wire::Unsend {
+                id: [1; 16],
+                at: 10,
+            },
         ];
         for w in all {
             let bytes = w.encode();
@@ -406,12 +432,30 @@ mod tests {
         use crate::channel::Capabilities;
         assert!(Capabilities::ALL.contains(Capabilities::REACTIONS));
         assert!(Capabilities::ALL.contains(Capabilities::TYPING));
+        assert!(Capabilities::ALL.contains(Capabilities::EDITS));
         assert!(REACTION_EMOJI.iter().all(|e| e.len() <= MAX_REACTION_BYTES));
         let long = Wire::React {
             id: [1; 16],
             emoji: "x".repeat(MAX_REACTION_BYTES + 1),
         };
         assert_eq!(Wire::decode(&long.encode()), Err(WireError::TooLong));
+    }
+
+    #[test]
+    fn empty_or_long_edits_are_rejected() {
+        let edit = |body: String| Wire::Edit {
+            id: [1; 16],
+            body,
+            at: 1,
+        };
+        assert!(matches!(
+            Wire::decode(&edit(" \n".into()).encode()),
+            Err(WireError::Malformed(_))
+        ));
+        assert_eq!(
+            Wire::decode(&edit("x".repeat(MAX_BODY_BYTES + 1)).encode()),
+            Err(WireError::TooLong)
+        );
     }
 
     #[test]

@@ -56,6 +56,12 @@ use zeroize::Zeroizing;
 
 const POLL: Duration = Duration::from_millis(50);
 
+/// Our sent messages can be edited or unsent this long after they were
+/// written (ms).
+pub const EDIT_WINDOW_MS: i64 = 15 * 60 * 1000;
+/// Leeway a receiver allows on top of [`EDIT_WINDOW_MS`] (ms).
+const EDIT_LEEWAY_MS: i64 = 60 * 1000;
+
 /// "Typing" repeated sooner than this for the same contact is not sent.
 pub const TYPING_EVERY: Duration = Duration::from_secs(2);
 /// How long a "typing" shows without a new one (the UI's timer).
@@ -174,6 +180,10 @@ pub enum UiEvent {
         mine: bool,
         emoji: Option<String>,
     },
+    /// A message was edited or unsent (ours or theirs), or our change of it
+    /// was sent or refused. Replace it in the chat; not something to
+    /// notify about.
+    MessageChanged(StoredMessage),
     /// The contact started (`true`, repeated while they type) or stopped
     /// typing to us. The UI stops showing it by itself after
     /// [`TYPING_SHOWN_FOR`] without a new one.
@@ -291,6 +301,14 @@ pub enum SendError {
     ReactionsUnsupported,
     #[error("not one of the reactions offered")]
     BadReaction,
+    #[error("this message cannot be edited or unsent")]
+    NotEditable,
+    #[error("messages can only be changed within 15 minutes of sending")]
+    TooLate,
+    #[error("the contact's app does not support editing")]
+    EditsUnsupported,
+    #[error("an edit cannot be empty")]
+    EmptyEdit,
     #[error(transparent)]
     Channel(#[from] ChannelError),
     #[error(transparent)]
@@ -759,6 +777,7 @@ impl Messenger {
         }
         let original = lock(&self.inner.db)
             .message_in(to, reply_to)?
+            .filter(|m| !m.edit.unsent)
             .ok_or(SendError::UnknownMessage)?;
         let quote = StoredQuote {
             id: original.id,
@@ -803,6 +822,87 @@ impl Messenger {
         });
         self.inner.wake();
         Ok(contact)
+    }
+
+    /// Change the text of our message `id`. A message that has not left
+    /// yet (queued or failed) just changes here. A sent one can be edited
+    /// within [`EDIT_WINDOW_MS`] of being written; the edit is kept and
+    /// sent like a message (latest state only). Refused at once when the
+    /// contact is online with an app too old for edits.
+    pub fn edit_message(&self, id: MessageId, body: &str) -> Result<StoredMessage, SendError> {
+        if body.trim().is_empty() {
+            return Err(SendError::EmptyEdit);
+        }
+        if body.len() > MAX_BODY_BYTES {
+            return Err(SendError::TooLong);
+        }
+        let m = self.own_message(id)?;
+        if matches!(m.status, MessageStatus::Queued | MessageStatus::Failed)
+            && lock(&self.inner.db).edit_unsent_body(id, body)?
+        {
+            return self.changed(id);
+        }
+        self.may_change(&m)?;
+        if !lock(&self.inner.db).set_my_edit(id, body, now_ms())? {
+            return Err(SendError::NotEditable);
+        }
+        self.inner.wake();
+        self.changed(id)
+    }
+
+    /// Take back our sent message `id`, within [`EDIT_WINDOW_MS`] of it
+    /// being written: its text, its reactions and quotes of it go on both
+    /// sides. Sent like a message. A message that has not left yet is
+    /// cancelled with [`Messenger::cancel_message`] instead.
+    pub fn unsend_message(&self, id: MessageId) -> Result<StoredMessage, SendError> {
+        let m = self.own_message(id)?;
+        if matches!(m.status, MessageStatus::Queued | MessageStatus::Failed) {
+            return Err(SendError::NotEditable);
+        }
+        self.may_change(&m)?;
+        if !lock(&self.inner.db).set_my_unsend(id, now_ms())? {
+            return Err(SendError::NotEditable);
+        }
+        self.inner.wake();
+        self.changed(id)
+    }
+
+    /// Our message `id`, if it can be changed at all.
+    fn own_message(&self, id: MessageId) -> Result<StoredMessage, SendError> {
+        let m = lock(&self.inner.db)
+            .message(id)?
+            .ok_or(SendError::UnknownMessage)?;
+        if m.direction != Direction::Outgoing || m.auto || m.edit.unsent {
+            return Err(SendError::NotEditable);
+        }
+        Ok(m)
+    }
+
+    /// Whether our sent message `m` may be changed now.
+    fn may_change(&self, m: &StoredMessage) -> Result<(), SendError> {
+        if now_ms() - m.created_at > EDIT_WINDOW_MS {
+            return Err(SendError::TooLate);
+        }
+        let key = lock(&self.inner.book)
+            .get(m.contact)
+            .map(|c| c.key)
+            .ok_or(SendError::UnknownContact)?;
+        let too_old = lock(&self.inner.sessions).get(&key).is_some_and(|s| {
+            s.alive.load(Ordering::SeqCst) && !s.peer.negotiated.supports(Capabilities::EDITS)
+        });
+        if too_old {
+            return Err(SendError::EditsUnsupported);
+        }
+        Ok(())
+    }
+
+    /// Message `id` as stored now, reported to the UI.
+    fn changed(&self, id: MessageId) -> Result<StoredMessage, SendError> {
+        let m = lock(&self.inner.db)
+            .message(id)?
+            .ok_or(SendError::UnknownMessage)?;
+        self.inner.emit(UiEvent::MessageChanged(m.clone()));
+        Ok(m)
     }
 
     /// The reactions in the conversation with `contact`, by message.
@@ -1039,6 +1139,7 @@ impl Inner {
             status: MessageStatus::Queued,
             auto,
             reply,
+            edit: Default::default(),
         };
         {
             let db = lock(&self.db);
@@ -1154,8 +1255,46 @@ impl Inner {
     fn waiting_for(&self, id: ContactId) -> u32 {
         let db = lock(&self.db);
         db.queued_count(id).unwrap_or(0)
+            + db.pending_change_count(id).unwrap_or(0)
             + db.pending_reaction_count(id).unwrap_or(0)
             + db.waiting_files_count(id).unwrap_or(0)
+    }
+
+    /// Send our edits and unsends waiting for `c`, after its messages.
+    /// True when none is left. If `c`'s app is too old for them, they stay
+    /// here, marked as not seen by `c`.
+    fn flush_changes(self: &Arc<Self>, c: &Contact) -> bool {
+        let pending = lock(&self.db).pending_changes(c.id).unwrap_or_default();
+        for m in pending {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let at = m.edit.edited_at.unwrap_or(m.created_at);
+            let wire = if m.edit.unsent {
+                Wire::Unsend { id: m.id.0, at }
+            } else {
+                Wire::Edit {
+                    id: m.id.0,
+                    body: m.body.clone(),
+                    at,
+                }
+            };
+            match self.deliver(c, &wire, Some(Capabilities::EDITS)) {
+                Ok(()) => {
+                    let _ = lock(&self.db).change_sent(m.id, m.edit.edited_at);
+                }
+                Err(SendError::EditsUnsupported) => {
+                    let db = lock(&self.db);
+                    let _ = db.change_refused(m.id);
+                    if let Ok(Some(now)) = db.message(m.id) {
+                        drop(db);
+                        self.emit(UiEvent::MessageChanged(now));
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Send our reactions waiting for `c`, after its messages (a reaction
@@ -1235,7 +1374,7 @@ impl Inner {
                 return false;
             }
         }
-        if !self.flush_reactions(&c) {
+        if !self.flush_changes(&c) || !self.flush_reactions(&c) {
             return false;
         }
         // Files after the messages: those often say what the file is.
@@ -1334,6 +1473,8 @@ impl Inner {
             {
                 return Err(if cap == Capabilities::SECRET_MESSAGES {
                     SendError::SecretUnsupported
+                } else if cap == Capabilities::EDITS {
+                    SendError::EditsUnsupported
                 } else if cap == Capabilities::REACTIONS {
                     SendError::ReactionsUnsupported
                 } else {
@@ -1460,6 +1601,33 @@ impl Inner {
         }
     }
 
+    /// `from` edited (`Some(body)`) or unsent their message `id` at `at`.
+    /// Applied only to a message they wrote to us, within the edit window
+    /// (both times are by their clock), and newer than its last change.
+    fn their_change(&self, from: ContactId, id: MessageId, at: i64, body: Option<String>) {
+        let db = lock(&self.db);
+        let Ok(Some(m)) = db.message_in(from, id) else {
+            return;
+        };
+        let age = at - m.created_at;
+        if m.direction != Direction::Incoming
+            || !(0..=EDIT_WINDOW_MS + EDIT_LEEWAY_MS).contains(&age)
+        {
+            return;
+        }
+        let applied = match &body {
+            Some(b) => db.apply_their_edit(from, id, b, at),
+            None => db.apply_their_unsend(from, id, at),
+        };
+        if !matches!(applied, Ok(true)) {
+            return;
+        }
+        if let Ok(Some(now)) = db.message(id) {
+            drop(db);
+            self.emit(UiEvent::MessageChanged(now));
+        }
+    }
+
     /// The contact whose key is exactly `key`, adding a new one if the key is
     /// unknown. `None` if the key is only a pending new key of a contact.
     fn contact_for(&self, key: PublicId) -> Option<ContactId> {
@@ -1501,6 +1669,7 @@ impl Inner {
                         mine: !q.mine,
                         text: q.text,
                     }),
+                    edit: Default::default(),
                 };
                 let new = lock(&self.db).insert_message(&m).unwrap_or(false);
                 // Ack duplicates too: the sender may have missed our first ack.
@@ -1588,6 +1757,8 @@ impl Inner {
             | Wire::FilePause { .. }
             | Wire::FileResume { .. }
             | Wire::FileCancel { .. }) => self.file_wire(s, from, w),
+            Wire::Edit { id, body, at } => self.their_change(from, MessageId(id), at, Some(body)),
+            Wire::Unsend { id, at } => self.their_change(from, MessageId(id), at, None),
             Wire::Typing { typing } => self.emit(UiEvent::Typing {
                 contact: from,
                 typing,

@@ -27,7 +27,7 @@ pub fn keychain_store() -> KeychainStore {
 }
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -142,6 +142,51 @@ pub struct StoredMessage {
     pub auto: bool,
     /// The message this one answers.
     pub reply: Option<StoredQuote>,
+    /// Edited or unsent (by its writer), and whether that still has to
+    /// reach the contact.
+    pub edit: EditInfo,
+}
+
+/// How a message was changed after it was sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditInfo {
+    /// When it was last edited or unsent (ms, by its writer's clock).
+    pub edited_at: Option<i64>,
+    /// Taken back: the body is empty and only "unsent" shows.
+    pub unsent: bool,
+    /// Ours only: whether the change reached the contact.
+    pub change: Change,
+}
+
+/// Where our edit or unsend stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing waiting (or not ours).
+    #[default]
+    None,
+    /// Waiting to be sent.
+    Pending,
+    /// The contact's app is too old for it: they still see the original.
+    Refused,
+}
+
+impl Change {
+    fn code(self) -> i64 {
+        match self {
+            Change::None => 0,
+            Change::Pending => 1,
+            Change::Refused => 2,
+        }
+    }
+
+    fn from_code(c: i64) -> Option<Self> {
+        Some(match c {
+            0 => Change::None,
+            1 => Change::Pending,
+            2 => Change::Refused,
+            _ => return None,
+        })
+    }
 }
 
 /// What a reply answers, as this device sees it.
@@ -311,6 +356,9 @@ impl Database {
         if found < 5 {
             self.conn.execute_batch(SCHEMA_V5)?;
         }
+        if found < 6 {
+            self.conn.execute_batch(SCHEMA_V6)?;
+        }
         Ok(())
     }
 
@@ -398,6 +446,14 @@ impl Database {
                 m.reply.as_ref().map(|q| q.text.as_str())
             ],
         )?;
+        if n == 1 && m.reply.is_some() {
+            // A reply to a message already unsent here does not show it.
+            self.conn.execute(
+                "UPDATE messages SET reply_text = ''
+                 WHERE id = ?1 AND reply_id IN (SELECT id FROM messages WHERE unsent = 1)",
+                params![m.id.0.as_slice()],
+            )?;
+        }
         Ok(n == 1)
     }
 
@@ -449,6 +505,152 @@ impl Database {
         Ok(n == 1)
     }
 
+    // ----- edits and unsends ------------------------------------------
+
+    /// Change the text of one of our messages that has not left yet
+    /// (queued or failed). False if it is not such a message (any more).
+    pub fn edit_unsent_body(&self, id: MessageId, body: &str) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET body = ?2
+             WHERE id = ?1 AND outgoing = 1 AND unsent = 0 AND status IN (?3, ?4)",
+            params![
+                id.0.as_slice(),
+                body,
+                MessageStatus::Queued.code(),
+                MessageStatus::Failed.code()
+            ],
+        )? == 1)
+    }
+
+    /// We edited our sent message `id` at `at`: keep the new text, to be
+    /// sent. False if it is not ours or was unsent.
+    pub fn set_my_edit(&self, id: MessageId, body: &str, at: i64) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET body = ?2, edited_at = ?3, change_state = 1
+             WHERE id = ?1 AND outgoing = 1 AND unsent = 0",
+            params![id.0.as_slice(), body, at],
+        )? == 1)
+    }
+
+    /// We unsent our message `id` at `at`, to be sent. False if it is not
+    /// ours or was unsent already.
+    pub fn set_my_unsend(&self, id: MessageId, at: i64) -> Result<bool, DbError> {
+        self.unsend(id, at, true, Change::Pending)
+    }
+
+    /// The contact edited message `id` at `at`. Applied only to their own
+    /// message, not unsent, and newer than the last change; false if not.
+    pub fn apply_their_edit(
+        &self,
+        contact: ContactId,
+        id: MessageId,
+        body: &str,
+        at: i64,
+    ) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET body = ?3, edited_at = ?4
+             WHERE id = ?1 AND peer_id = ?2 AND outgoing = 0 AND unsent = 0
+               AND (edited_at IS NULL OR edited_at < ?4)",
+            params![id.0.as_slice(), contact.0 as i64, body, at],
+        )? == 1)
+    }
+
+    /// The contact unsent their message `id` at `at` (not older than its
+    /// last edit). False if not applied.
+    pub fn apply_their_unsend(
+        &self,
+        contact: ContactId,
+        id: MessageId,
+        at: i64,
+    ) -> Result<bool, DbError> {
+        let theirs: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE id = ?1 AND peer_id = ?2 AND outgoing = 0 AND unsent = 0
+                   AND (edited_at IS NULL OR edited_at <= ?3)",
+                params![id.0.as_slice(), contact.0 as i64, at],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if theirs.is_none() {
+            return Ok(false);
+        }
+        self.unsend(id, at, false, Change::None)
+    }
+
+    /// Empty message `id` (ours or theirs), drop its reactions and every
+    /// quote of it.
+    fn unsend(&self, id: MessageId, at: i64, ours: bool, change: Change) -> Result<bool, DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
+            "UPDATE messages SET body = '', reply_id = NULL, reply_mine = NULL, reply_text = NULL,
+                    unsent = 1, edited_at = ?2, change_state = ?4
+             WHERE id = ?1 AND outgoing = ?3 AND unsent = 0",
+            params![id.0.as_slice(), at, ours, change.code()],
+        )?;
+        if n == 1 {
+            tx.execute(
+                "DELETE FROM reactions WHERE message_id = ?1",
+                params![id.0.as_slice()],
+            )?;
+            tx.execute(
+                "UPDATE messages SET reply_text = '' WHERE reply_id = ?1",
+                params![id.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Our edits and unsends waiting for `contact`, oldest message first.
+    pub fn pending_changes(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
+        Ok(self
+            .conversation(contact)?
+            .into_iter()
+            .filter(|m| m.edit.change == Change::Pending)
+            .collect())
+    }
+
+    /// How many of our changes wait to be sent to `contact`.
+    pub fn pending_change_count(&self, contact: ContactId) -> Result<u32, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM messages WHERE peer_id = ?1 AND outgoing = 1 AND change_state = 1",
+            [contact.0 as i64],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Our change to `id` made at `at` reached the contact. Still pending
+    /// if it was changed again meanwhile.
+    pub fn change_sent(&self, id: MessageId, at: Option<i64>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE messages SET change_state = 0
+             WHERE id = ?1 AND change_state = 1 AND edited_at IS ?2",
+            params![id.0.as_slice(), at],
+        )?;
+        Ok(())
+    }
+
+    /// The contact's app cannot take our change to `id`.
+    pub fn change_refused(&self, id: MessageId) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE messages SET change_state = 2 WHERE id = ?1 AND change_state = 1",
+            params![id.0.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Tests: pretend message `id` was written at `at`.
+    #[cfg(test)]
+    pub fn set_created_at(&self, id: MessageId, at: i64) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE messages SET created_at = ?2 WHERE id = ?1",
+            params![id.0.as_slice(), at],
+        )?;
+        Ok(())
+    }
+
     // ----- outgoing queue ----------------------------------------------
 
     /// How many messages wait in the queue for `contact`.
@@ -470,6 +672,8 @@ impl Database {
              UNION
              SELECT m.peer_id FROM reactions r JOIN messages m ON m.id = r.message_id
              WHERE r.mine = 1 AND r.pending = 1
+             UNION
+             SELECT peer_id FROM messages WHERE outgoing = 1 AND change_state = 1
              ORDER BY 1",
         )?;
         let rows = stmt.query_map(
@@ -734,7 +938,8 @@ impl Database {
     /// One message, whichever conversation it is in, if it is stored.
     pub fn message(&self, id: MessageId) -> Result<Option<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text,
+                    edited_at, unsent, change_state FROM messages
              WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id.0.as_slice()], message_row)?;
@@ -868,7 +1073,8 @@ impl Database {
         id: MessageId,
     ) -> Result<Option<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text,
+                    edited_at, unsent, change_state FROM messages
              WHERE id = ?1 AND peer_id = ?2",
         )?;
         let mut rows = stmt.query_map(params![id.0.as_slice(), contact.0 as i64], message_row)?;
@@ -879,7 +1085,8 @@ impl Database {
     /// same timestamp keep their id order (ULIDs sort by time too).
     pub fn conversation(&self, contact: ContactId) -> Result<Vec<StoredMessage>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text,
+                    edited_at, unsent, change_state FROM messages
              WHERE peer_id = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([contact.0 as i64], message_row)?;
@@ -903,12 +1110,14 @@ impl Database {
         // Lowering every body costs about twice the scan, so only do it when
         // the needle has a letter that has a case.
         let sql = if needle.bytes().any(|b| b.is_ascii_alphabetic()) {
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
-             WHERE instr(lower(body), lower(?1)) > 0 AND (?2 IS NULL OR peer_id = ?2)
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text,
+                    edited_at, unsent, change_state FROM messages
+             WHERE instr(lower(body), lower(?1)) > 0 AND (?2 IS NULL OR peer_id = ?2) AND unsent = 0
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         } else {
-            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text FROM messages
-             WHERE instr(body, ?1) > 0 AND (?2 IS NULL OR peer_id = ?2)
+            "SELECT id, peer_id, outgoing, body, created_at, status, auto, reply_id, reply_mine, reply_text,
+                    edited_at, unsent, change_state FROM messages
+             WHERE instr(body, ?1) > 0 AND (?2 IS NULL OR peer_id = ?2) AND unsent = 0
              ORDER BY created_at DESC, id DESC LIMIT ?3"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -932,7 +1141,7 @@ impl Database {
     pub fn chat_summaries(&self) -> Result<Vec<(ContactId, u32, i64)>, DbError> {
         let mut st = self.conn.prepare(
             "SELECT peer_id,
-                    SUM(CASE WHEN outgoing = 0 AND status < 2 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN outgoing = 0 AND status < 2 AND unsent = 0 THEN 1 ELSE 0 END),
                     MAX(created_at)
              FROM messages GROUP BY peer_id",
         )?;
@@ -1182,6 +1391,16 @@ PRAGMA user_version = 5;
 COMMIT;
 ";
 
+/// Version 6: messages can be edited or unsent after they were sent.
+const SCHEMA_V6: &str = "
+BEGIN;
+ALTER TABLE messages ADD COLUMN edited_at INTEGER;
+ALTER TABLE messages ADD COLUMN unsent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN change_state INTEGER NOT NULL DEFAULT 0; -- ours: 0 none, 1 pending, 2 refused
+PRAGMA user_version = 6;
+COMMIT;
+";
+
 fn encode_trust(s: &TrustState) -> (i64, Option<PublicId>, Option<i64>) {
     match s {
         TrustState::New => (0, None, None),
@@ -1226,7 +1445,8 @@ fn decode_trust(
 }
 
 /// A message row, as `SELECT id, peer_id, outgoing, body, created_at,
-/// status, auto, reply_id, reply_mine, reply_text` gives it.
+/// status, auto, reply_id, reply_mine, reply_text, edited_at, unsent,
+/// change_state` gives it.
 struct MessageRow {
     id: Vec<u8>,
     peer: i64,
@@ -1236,6 +1456,9 @@ struct MessageRow {
     status: i64,
     auto: bool,
     reply: Option<(Vec<u8>, bool, String)>,
+    edited_at: Option<i64>,
+    unsent: bool,
+    change: i64,
 }
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
@@ -1257,6 +1480,9 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
                 reply_text.unwrap_or_default(),
             )
         }),
+        edited_at: r.get(10)?,
+        unsent: r.get(11)?,
+        change: r.get(12)?,
     })
 }
 
@@ -1270,6 +1496,9 @@ fn stored_message(
         status,
         auto,
         reply,
+        edited_at,
+        unsent,
+        change,
     }: MessageRow,
 ) -> Result<StoredMessage, DbError> {
     let corrupt = || DbError::Corrupt("messages");
@@ -1294,6 +1523,11 @@ fn stored_message(
         status: MessageStatus::from_code(status).ok_or(DbError::Corrupt("messages"))?,
         auto,
         reply,
+        edit: EditInfo {
+            edited_at,
+            unsent,
+            change: Change::from_code(change).ok_or(DbError::Corrupt("messages"))?,
+        },
     })
 }
 
@@ -1346,6 +1580,7 @@ mod tests {
             status: MessageStatus::Delivered,
             auto: false,
             reply: None,
+            edit: EditInfo::default(),
         }
     }
 
@@ -1737,6 +1972,7 @@ mod tests {
                 status: MessageStatus::Delivered,
                 auto: false,
                 reply: None,
+                edit: EditInfo::default(),
             })
             .unwrap();
         }
@@ -2092,7 +2328,7 @@ mod tests {
             insert_old_message(&db, "ก่อนรุ่น 5");
         }
         let db = Database::open_with_key(&t.path(), &key).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let (a, b) = (ContactId(1), ContactId(2));
         let first = MessageId([1; 16]);
         assert_eq!(db.message(first).unwrap().unwrap().body, "ก่อนรุ่น 5");
@@ -2169,6 +2405,138 @@ mod tests {
             .query_row("SELECT count(*) FROM reactions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_version_5_database_upgrades_to_6_and_messages_can_be_edited_and_unsent() {
+        let t = TempDb::new("upgrade-6");
+        let key = [7; KEY_LEN];
+        {
+            std::fs::create_dir_all(t.path().parent().unwrap()).unwrap();
+            let conn = Connection::open(t.path()).unwrap();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+                .unwrap();
+            for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5] {
+                conn.execute_batch(s).unwrap();
+            }
+            let db = Database { conn };
+            db.save_contact(&contact(1, TrustState::Verified)).unwrap();
+            db.save_contact(&contact(2, TrustState::Verified)).unwrap();
+            insert_old_message(&db, "ก่อนรุ่น 6");
+        }
+        let db = Database::open_with_key(&t.path(), &key).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        let (a, b) = (ContactId(1), ContactId(2));
+        let theirs = MessageId([1; 16]);
+        assert_eq!(
+            db.message(theirs).unwrap().unwrap().edit,
+            EditInfo::default()
+        );
+
+        // Ours, sent: edited, waiting, then sent.
+        let ours = StoredMessage {
+            direction: Direction::Outgoing,
+            ..msg(2, a, 20, "ประชุม 14.00")
+        };
+        db.insert_message(&ours).unwrap();
+        assert!(db.set_my_edit(ours.id, "ประชุม 15.00", 30).unwrap());
+        let m = db.message(ours.id).unwrap().unwrap();
+        assert_eq!(m.body, "ประชุม 15.00");
+        assert_eq!(m.edit.edited_at, Some(30));
+        assert_eq!(m.edit.change, Change::Pending);
+        assert_eq!(db.pending_change_count(a).unwrap(), 1);
+        assert_eq!(db.contacts_with_queue().unwrap(), [a]);
+        assert!(db.search_messages("14.00", None, 5).unwrap().is_empty());
+        // Edited again before the first went out: still pending.
+        assert!(db.set_my_edit(ours.id, "ประชุม 16.00", 40).unwrap());
+        db.change_sent(ours.id, Some(30)).unwrap();
+        assert_eq!(db.pending_changes(a).unwrap().len(), 1);
+        db.change_sent(ours.id, Some(40)).unwrap();
+        assert!(db.pending_changes(a).unwrap().is_empty());
+        assert!(db.contacts_with_queue().unwrap().is_empty());
+
+        // Theirs: only newer edits, only from them.
+        assert!(!db.apply_their_edit(b, theirs, "ผิดแชท", 50).unwrap());
+        assert!(db.apply_their_edit(a, theirs, "แก้แล้ว", 50).unwrap());
+        assert!(!db.apply_their_edit(a, theirs, "เก่ากว่า", 45).unwrap());
+        assert!(!db.apply_their_edit(a, ours.id, "ของเรา", 60).unwrap());
+        assert_eq!(db.message(theirs).unwrap().unwrap().body, "แก้แล้ว");
+
+        // Unsent: text, reactions and quotes go; unread and search skip it.
+        let reply = StoredMessage {
+            direction: Direction::Outgoing,
+            reply: Some(StoredQuote {
+                id: theirs,
+                mine: false,
+                text: "แก้แล้ว".into(),
+            }),
+            ..msg(3, a, 55, "ตอบ")
+        };
+        db.insert_message(&reply).unwrap();
+        db.set_their_reaction(theirs, Some("👍")).unwrap();
+        db.set_my_reaction(theirs, Some("❤️")).unwrap();
+        assert_eq!(db.chat_summaries().unwrap()[0].1, 0, "the old one was read");
+        db.conn
+            .execute(
+                "UPDATE messages SET status = 1 WHERE id = ?1",
+                [theirs.0.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(db.chat_summaries().unwrap()[0].1, 1);
+        assert!(
+            !db.apply_their_unsend(a, theirs, 49).unwrap(),
+            "older than its edit"
+        );
+        assert!(db.apply_their_unsend(a, theirs, 70).unwrap());
+        let gone = db.message(theirs).unwrap().unwrap();
+        assert!(gone.edit.unsent);
+        assert_eq!(gone.body, "");
+        assert_eq!(gone.edit.change, Change::None);
+        assert!(db.reactions(a).unwrap().is_empty());
+        assert_eq!(
+            db.message(reply.id).unwrap().unwrap().reply.unwrap().text,
+            ""
+        );
+        assert_eq!(db.chat_summaries().unwrap()[0].1, 0);
+        assert!(db.search_messages("แก้", None, 5).unwrap().is_empty());
+        assert!(
+            !db.apply_their_edit(a, theirs, "ฟื้น", 80).unwrap(),
+            "unsent is final"
+        );
+        // A reply that arrives later does not show it either.
+        let late = StoredMessage {
+            reply: Some(StoredQuote {
+                id: theirs,
+                mine: true,
+                text: "แก้แล้ว".into(),
+            }),
+            ..msg(4, a, 90, "ตอบช้า")
+        };
+        db.insert_message(&late).unwrap();
+        assert_eq!(
+            db.message(late.id).unwrap().unwrap().reply.unwrap().text,
+            ""
+        );
+
+        // Ours unsent: waiting, then refused by an old app.
+        assert!(db.set_my_unsend(ours.id, 100).unwrap());
+        assert!(!db.set_my_unsend(ours.id, 101).unwrap());
+        assert_eq!(db.pending_changes(a).unwrap()[0].edit.edited_at, Some(100));
+        db.change_refused(ours.id).unwrap();
+        assert_eq!(
+            db.message(ours.id).unwrap().unwrap().edit.change,
+            Change::Refused
+        );
+        assert_eq!(db.pending_change_count(a).unwrap(), 0);
+
+        // Not yet sent: edited here only.
+        let q = queued(5, a, 110);
+        db.insert_message(&q).unwrap();
+        assert!(db.edit_unsent_body(q.id, "แก้ก่อนส่ง").unwrap());
+        let m = db.message(q.id).unwrap().unwrap();
+        assert_eq!((m.body.as_str(), m.edit), ("แก้ก่อนส่ง", EditInfo::default()));
+        assert!(!db.edit_unsent_body(reply.id, "ส่งไปแล้ว").unwrap());
     }
 
     #[test]

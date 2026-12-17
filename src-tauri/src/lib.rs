@@ -98,6 +98,16 @@ fn message(m: &StoredMessage) -> Value {
             "mine": q.mine,
             "text": q.text,
         })),
+        "edited": m.edit.edited_at.is_some() && !m.edit.unsent,
+        "unsent": m.edit.unsent,
+        "change": match m.edit.change {
+            app_core::db::Change::None => Value::Null,
+            app_core::db::Change::Pending => json!("pending"),
+            app_core::db::Change::Refused => json!("refused"),
+        },
+        // Ours, sent: edit and unsend show until then.
+        "editable_until": (m.direction == Direction::Outgoing && !m.auto && !m.edit.unsent)
+            .then(|| m.created_at + app_core::messaging::EDIT_WINDOW_MS),
     })
 }
 
@@ -359,6 +369,50 @@ fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
             v
         })
         .collect())
+}
+
+fn edit_error(e: app_core::messaging::SendError) -> String {
+    use app_core::messaging::SendError as E;
+    match e {
+        E::TooLate => "แก้ไขได้ภายใน 15 นาทีหลังส่งเท่านั้น".into(),
+        E::NotEditable => "แก้ไขข้อความนี้ไม่ได้".into(),
+        E::UnknownMessage => "ไม่พบข้อความ".into(),
+        E::EditsUnsupported => "แอปของอีกฝ่ายยังไม่รองรับการแก้ไข".into(),
+        E::EmptyEdit => "ข้อความว่าง ถ้าจะลบให้ใช้ ยกเลิกการส่ง".into(),
+        other => send_error(other),
+    }
+}
+
+/// Change the text of one of our messages.
+#[tauri::command]
+async fn edit_message(app: AppHandle, id: String, body: String) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let id = message_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .edit_message(id, &body)
+            .map(|m| message(&m))
+            .map_err(edit_error)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Take back one of our sent messages on both sides.
+#[tauri::command]
+async fn unsend_message(app: AppHandle, id: String) -> Res<Value> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let id = message_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        c.messenger
+            .unsend_message(id)
+            .map(|m| message(&m))
+            .map_err(edit_error)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// We are typing to `contact`, or stopped. Best effort: never an error.
@@ -1321,6 +1375,8 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                 }
                 // Ours: into the chat like a message we sent, no notification.
                 UiEvent::AutoReplied(m) => json!({ "kind": "message", "message": message(m) }),
+                // Replaced in the chat, never notified.
+                UiEvent::MessageChanged(m) => json!({ "kind": "changed", "message": message(m) }),
                 // Live only: never notified or stored.
                 UiEvent::Typing { contact, typing } => {
                     json!({ "kind": "typing", "contact": contact.0, "typing": typing })
@@ -1568,6 +1624,8 @@ pub fn run() {
             send_text,
             react,
             typing,
+            edit_message,
+            unsend_message,
             send_text_many,
             send_files_many,
             send_pasted_image,

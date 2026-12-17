@@ -64,6 +64,7 @@ const contacts: any[] = people.map(([name, department, state, presence, fp], i) 
 }));
 
 let seq = 1;
+const EDIT_WINDOW = 15 * 60_000;
 const msg = (contact: number, outgoing: boolean, body: string, ago: number, status = "read") => ({
   id: String(seq++).padStart(26, "0"),
   contact,
@@ -71,6 +72,8 @@ const msg = (contact: number, outgoing: boolean, body: string, ago: number, stat
   body,
   created_at: now - ago * min,
   status,
+  // Ours: edit and unsend show for 15 minutes.
+  editable_until: outgoing ? now - ago * min + EDIT_WINDOW : null,
 });
 const chats: Record<number, any[]> = {
   1: [
@@ -82,7 +85,7 @@ const chats: Record<number, any[]> = {
   2: [msg(2, false, "สวัสดีครับ ลองแอปใหม่อยู่", 40), msg(2, true, "เห็นแล้วครับ ขึ้นในเรดาร์เลย", 39)],
   3: [msg(3, false, "ไฟล์แบนเนอร์อยู่ในโฟลเดอร์กลางนะ", 1500)],
   4: [msg(4, false, "ประชุมบ่ายสองย้ายไปห้อง 3 นะคะ", 300)],
-  5: [msg(5, false, "เครื่องผมยังใช้แอปรุ่นเก่าอยู่ครับ", 90)],
+  5: [msg(5, false, "เครื่องผมยังใช้แอปรุ่นเก่าอยู่ครับ", 90), msg(5, true, "ส่งเอกสารให้แล้วครับ", 2)],
   6: [
     msg(6, true, "ของที่ฝากไว้เมื่อวานส่งรึยังครับ", 60 * 24 * 8, "failed"),
     msg(6, true, "พรุ่งนี้เช้าเข้าออฟฟิศไหมครับ", 20, "queued"),
@@ -143,7 +146,12 @@ const AWAY_DEFAULT = "ตอนนี้ไม่อยู่ที่เคร�
 const awayState = { away: false, reply_on: true, message: AWAY_DEFAULT, default_message: AWAY_DEFAULT, max: 500 };
 let napaAnswered = false;
 // One auto-reply we sent while away earlier, to show the label on our side.
-chats[2].push({ ...msg(2, true, AWAY_DEFAULT, 30), auto: true });
+chats[2].push({ ...msg(2, true, AWAY_DEFAULT, 30), auto: true, editable_until: null });
+// วิทยา edited one message and took back another.
+chats[2].push(
+  { ...msg(2, false, "ไฟล์อยู่ในไดรฟ์กลาง โฟลเดอร์ IT", 29), edited: true },
+  { ...msg(2, false, "", 28), unsent: true },
+);
 
 const pendingOf = (contact: number) =>
   (chats[contact] ?? []).filter((m) => m.status === "queued").length +
@@ -299,6 +307,27 @@ const handlers: Record<string, (a: any) => any> = {
       const id = handlers.send_files({ contact, paths: a.paths });
       return { contact, ok: true, id, waiting: c.composer === "offline" };
     }),
+  // As the core does, but the change "reaches" the other side at once.
+  edit_message: (a) => {
+    const m = ownMessage(a.id);
+    if (!a.body.trim()) throw "ข้อความว่าง ถ้าจะลบให้ใช้ ยกเลิกการส่ง";
+    if (m.status !== "queued" && m.status !== "failed") {
+      mayChange(m);
+      m.edited = true;
+    }
+    m.body = a.body;
+    emit("core", { kind: "changed", message: m });
+    return m;
+  },
+  unsend_message: (a) => {
+    const m = ownMessage(a.id);
+    if (m.status === "queued" || m.status === "failed") throw "แก้ไขข้อความนี้ไม่ได้";
+    mayChange(m);
+    Object.assign(m, { body: "", unsent: true, edited: false, reply: null, reactions: null, editable_until: null });
+    for (const x of chats[m.contact]) if (x.reply?.id === m.id) x.reply = { ...x.reply, text: "" };
+    emit("core", { kind: "changed", message: m });
+    return m;
+  },
   cancel_message: (a) => {
     for (const [k, list] of Object.entries(chats)) {
       const i = list.findIndex((m) => m.id === a.id && m.status === "queued");
@@ -315,7 +344,7 @@ const handlers: Record<string, (a: any) => any> = {
       const i = list.findIndex((m) => m.id === a.id && m.status === "failed");
       if (i >= 0) {
         const [m] = list.splice(i, 1);
-        Object.assign(m, { status: "queued", created_at: Date.now() });
+        Object.assign(m, { status: "queued", created_at: Date.now(), editable_until: Date.now() + EDIT_WINDOW });
         list.push(m);
         recount(Number(k));
         return m;
@@ -468,6 +497,20 @@ const handlers: Record<string, (a: any) => any> = {
 };
 
 const typingSent: { contact: number; typing: boolean }[] = [];
+
+function ownMessage(id: string) {
+  const m = Object.values(chats)
+    .flat()
+    .find((m) => m.id === id);
+  if (!m) throw "ไม่พบข้อความ";
+  if (!m.outgoing || m.auto || m.unsent || m.secret) throw "แก้ไขข้อความนี้ไม่ได้";
+  return m;
+}
+
+function mayChange(m: any) {
+  if (Date.now() > (m.editable_until ?? 0)) throw "แก้ไขได้ภายใน 15 นาทีหลังส่งเท่านั้น";
+  if (OLD_APP.has(m.contact)) throw "แอปของอีกฝ่ายยังไม่รองรับการแก้ไข";
+}
 
 export const mock = {
   typingSent,

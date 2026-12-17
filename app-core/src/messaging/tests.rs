@@ -693,6 +693,7 @@ fn cancelled_messages_never_leave_and_old_ones_expire_and_can_be_retried() {
         status: MessageStatus::Queued,
         auto: false,
         reply: None,
+        edit: Default::default(),
     };
     lock(&a.m.inner.db).insert_message(&old).unwrap();
     a.m.inner.pump_once();
@@ -1306,4 +1307,235 @@ fn an_older_app_gets_no_typing() {
     // The channel is still fine.
     a.m.send_text(b_at_a, "ได้ครับ").unwrap();
     next_message(&b);
+}
+
+// ----- edits and unsends ---------------------------------------------------
+
+fn next_change(n: &Node) -> StoredMessage {
+    match n.wait(SEC * 5, |e| matches!(e, UiEvent::MessageChanged(_))) {
+        Some(UiEvent::MessageChanged(m)) => m,
+        _ => panic!("no change arrived"),
+    }
+}
+
+/// a wrote `body` to b, and b has it.
+fn sent_to_b(body: &str) -> (Node, Node, ContactId, ContactId, StoredMessage) {
+    let (a, b, b_at_a, a_at_b) = pair();
+    let m = a.m.send_text(b_at_a, body).unwrap();
+    next_message(&b);
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    a.drain();
+    (a, b, b_at_a, a_at_b, m)
+}
+
+#[test]
+fn an_edit_and_an_unsend_show_on_both_sides_without_a_new_message() {
+    let (a, b, b_at_a, a_at_b, m) = sent_to_b("ประชุม 14.00");
+    let edited = a.m.edit_message(m.id, "ประชุม 15.00").unwrap();
+    assert_eq!(edited.body, "ประชุม 15.00");
+    assert!(edited.edit.edited_at.is_some());
+    assert_eq!(next_change(&a).id, m.id);
+    let at_b = next_change(&b);
+    assert_eq!((at_b.id, at_b.body.as_str()), (m.id, "ประชุม 15.00"));
+    assert_eq!(at_b.edit.edited_at, edited.edit.edited_at);
+    assert!(until(|| lock(&a.m.inner.db)
+        .pending_change_count(b_at_a)
+        .unwrap()
+        == 0));
+    assert_eq!(
+        a.m.conversation(b_at_a).unwrap()[0].edit.change,
+        crate::db::Change::None
+    );
+
+    a.m.unsend_message(m.id).unwrap();
+    let gone = next_change(&b);
+    assert!(gone.edit.unsent);
+    assert_eq!(gone.body, "");
+    let kept = &b.m.conversation(a_at_b).unwrap()[0];
+    assert!(kept.edit.unsent);
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::Message(_)))
+            .is_none(),
+        "a change is not a new message"
+    );
+    // Unsent is final.
+    assert!(matches!(
+        a.m.edit_message(m.id, "กลับมา"),
+        Err(SendError::NotEditable)
+    ));
+}
+
+/// Poll `f` for up to 5 s.
+fn until(f: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + SEC * 5;
+    while Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn a_message_not_sent_yet_is_edited_here_only() {
+    let (a, b, b_at_a, _) = pair();
+    go_offline(&a, &b);
+    let m = a.m.send_text(b_at_a, "พรุ่งนี้ 9 โมง").unwrap();
+    let e = a.m.edit_message(m.id, "พรุ่งนี้ 10 โมง").unwrap();
+    assert_eq!(e.body, "พรุ่งนี้ 10 โมง");
+    assert_eq!(e.edit.edited_at, None, "no 'edited' mark");
+    assert!(matches!(
+        a.m.unsend_message(m.id),
+        Err(SendError::NotEditable)
+    ));
+    come_back(&a, &b);
+    assert_eq!(next_message(&b).body, "พรุ่งนี้ 10 โมง");
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::MessageChanged(_)))
+            .is_none()
+    );
+}
+
+#[test]
+fn only_our_own_recent_messages_can_be_changed() {
+    let (a, b, b_at_a, a_at_b, m) = sent_to_b("ส่งแล้ว");
+    let theirs = b.m.send_text(a_at_b, "ของบี").unwrap();
+    next_message(&a);
+    assert!(matches!(
+        a.m.edit_message(theirs.id, "แก้ของคนอื่น"),
+        Err(SendError::NotEditable)
+    ));
+    assert!(matches!(
+        a.m.edit_message(m.id, "  "),
+        Err(SendError::EmptyEdit)
+    ));
+    assert!(matches!(
+        a.m.edit_message(MessageId([9; 16]), "x"),
+        Err(SendError::UnknownMessage)
+    ));
+    lock(&a.m.inner.db)
+        .set_created_at(m.id, now_ms() - EDIT_WINDOW_MS - 1000)
+        .unwrap();
+    assert!(matches!(
+        a.m.edit_message(m.id, "สาย"),
+        Err(SendError::TooLate)
+    ));
+    assert!(matches!(a.m.unsend_message(m.id), Err(SendError::TooLate)));
+    assert_eq!(a.m.conversation(b_at_a).unwrap()[0].body, "ส่งแล้ว");
+}
+
+#[test]
+fn changes_that_are_forged_late_or_stale_are_ignored() {
+    let (a, b, b_at_a, a_at_b, m) = sent_to_b("ต้นฉบับ");
+    let c = node("c");
+    let c_at_b = b.sees(&c, "Kamon");
+    let elsewhere = b.m.send_text(c_at_b, "ของกมล").unwrap();
+    let mine_at_b = b.m.send_text(a_at_b, "ของบีเอง").unwrap();
+    next_message(&a);
+    let to_b = a.m.contact(b_at_a).unwrap();
+    let now = now_ms();
+    for w in [
+        // b's own message, and a message of b's chat with c.
+        Wire::Edit {
+            id: mine_at_b.id.0,
+            body: "ปลอม".into(),
+            at: now,
+        },
+        Wire::Unsend {
+            id: elsewhere.id.0,
+            at: now,
+        },
+        // Made after the window.
+        Wire::Edit {
+            id: m.id.0,
+            body: "สายไป".into(),
+            at: m.created_at + EDIT_WINDOW_MS + EDIT_LEEWAY_MS + 1,
+        },
+        // Before the message was written.
+        Wire::Unsend {
+            id: m.id.0,
+            at: m.created_at - 1,
+        },
+        Wire::Edit {
+            id: m.id.0,
+            body: "ใหม่".into(),
+            at: m.created_at + 2000,
+        },
+        // Older than the one applied.
+        Wire::Edit {
+            id: m.id.0,
+            body: "เก่ากว่า".into(),
+            at: m.created_at + 1000,
+        },
+    ] {
+        a.m.inner.deliver(&to_b, &w, None).unwrap();
+    }
+    assert_eq!(next_change(&b).body, "ใหม่");
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::MessageChanged(_)))
+            .is_none()
+    );
+    let at_b = b.m.conversation(a_at_b).unwrap();
+    assert_eq!(at_b.iter().find(|x| x.id == m.id).unwrap().body, "ใหม่");
+    assert_eq!(
+        at_b.iter().find(|x| x.id == mine_at_b.id).unwrap().body,
+        "ของบีเอง"
+    );
+    assert!(!b.m.conversation(c_at_b).unwrap()[0].edit.unsent);
+}
+
+#[test]
+fn changes_made_offline_send_only_the_latest_state() {
+    let (a, b, b_at_a, _, m) = sent_to_b("ร่างแรก");
+    go_offline(&a, &b);
+    a.m.inner.drop_session(&b.key);
+    a.m.edit_message(m.id, "ร่างสอง").unwrap();
+    a.m.edit_message(m.id, "ร่างสาม").unwrap();
+    a.m.unsend_message(m.id).unwrap();
+    assert_eq!(
+        a.m.conversation(b_at_a).unwrap()[0].edit.change,
+        crate::db::Change::Pending
+    );
+    b.drain();
+    come_back(&a, &b);
+    let got = next_change(&b);
+    assert!(got.edit.unsent, "only the unsend arrives");
+    assert!(
+        b.wait(SEC, |e| matches!(e, UiEvent::MessageChanged(_)))
+            .is_none()
+    );
+    assert!(until(|| lock(&a.m.inner.db)
+        .pending_change_count(b_at_a)
+        .unwrap()
+        == 0));
+}
+
+#[test]
+fn an_older_app_online_is_refused_and_one_offline_marks_the_change() {
+    let (a, b) = (node("a"), node_without("b", Capabilities::EDITS));
+    let b_at_a = a.sees(&b, "Somying");
+    b.sees(&a, "Somchai");
+    let m = a.m.send_text(b_at_a, "ข้อความแรก").unwrap();
+    next_message(&b);
+    assert!(until_status(&a, b_at_a, m.id, MessageStatus::Delivered));
+    assert!(matches!(
+        a.m.edit_message(m.id, "แก้"),
+        Err(SendError::EditsUnsupported)
+    ));
+    assert_eq!(a.m.conversation(b_at_a).unwrap()[0].body, "ข้อความแรก");
+
+    go_offline(&a, &b);
+    a.m.inner.drop_session(&b.key);
+    a.m.unsend_message(m.id).unwrap();
+    a.drain();
+    come_back(&a, &b);
+    let refused = next_change(&a);
+    assert_eq!(refused.edit.change, crate::db::Change::Refused);
+    assert!(refused.edit.unsent, "kept on our side");
+    assert!(
+        !b.m.conversation(b.m.contacts()[0].id).unwrap()[0]
+            .edit
+            .unsent
+    );
 }

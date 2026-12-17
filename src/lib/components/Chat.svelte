@@ -12,6 +12,7 @@
     dropping = false,
     send,
     react,
+    change,
     typing = false,
     sendSecret,
     attach,
@@ -34,6 +35,8 @@
     send: (text: string, replyTo?: string) => Promise<string | null>;
     /** React to a message with an emoji; `null` takes ours back. */
     react: (id: string, emoji: string | null) => Promise<string | null>;
+    /** Edit one of our messages (`null` unsends it). */
+    change: (id: string, body: string | null) => Promise<string | null>;
     /** The contact is typing to us right now. */
     typing?: boolean;
     sendSecret: (text: string) => Promise<string | null>;
@@ -163,6 +166,7 @@
 
   function startReply(m: Message) {
     if (!canQuote(m) || secretMode || keyChanged) return;
+    stopEdit();
     replyTo = m;
     tick().then(() => input?.focus());
   }
@@ -173,7 +177,7 @@
   let typingTo: number | null = null;
   let typingAt = 0;
   function typed() {
-    if (!draft.trim() || secretMode || offline || keyChanged) return stopTyping();
+    if (!draft.trim() || secretMode || offline || keyChanged || editing) return stopTyping();
     const now = Date.now();
     if (typingTo === contact.id && now - typingAt < 3000) return;
     if (typingTo !== null && typingTo !== contact.id) stopTyping();
@@ -188,6 +192,49 @@
     typingAt = 0;
   }
   $effect(() => () => stopTyping());
+
+  // Editing and unsending our messages. The clock hides the buttons when
+  // the 15 minutes are up.
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(t);
+  });
+  let editing = $state<Message | null>(null);
+  let confirming = $state<string | null>(null);
+  /** What was being typed before "แก้ไข", given back afterwards. */
+  let kept = "";
+  const notSent = (m: Message) => m.status === "queued" || m.status === "failed";
+  const canEdit = (m: Message) =>
+    m.outgoing && !m.secret && !m.unsent && !m.auto && !!m.body && !secretMode && !keyChanged && (notSent(m) || (m.editable_until ?? 0) > now);
+  const canUnsend = (m: Message) => canEdit(m) && !notSent(m);
+
+  function startEdit(m: Message) {
+    if (!canEdit(m)) return;
+    if (!editing) kept = draft;
+    stopTyping();
+    replyTo = null;
+    confirming = null;
+    editing = m;
+    draft = m.body;
+    error = "";
+    tick().then(() => input?.focus());
+  }
+
+  function stopEdit() {
+    if (!editing) return;
+    editing = null;
+    draft = kept;
+    kept = "";
+  }
+
+  async function unsend(m: Message) {
+    confirming = null;
+    error = "";
+    const r = await change(m.id, null);
+    if (r) error = r;
+    else if (editing?.id === m.id) stopEdit();
+  }
 
   // Reactions: the six offered, and the message whose picker is open.
   const EMOJI = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
@@ -370,6 +417,9 @@
     flash = null;
     replyTo = null;
     picking = null;
+    editing = null;
+    confirming = null;
+    kept = "";
     untrack(() => {
       stopTyping();
       dropPasted();
@@ -389,6 +439,14 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     if (pasted) return void sendPasted();
+    if (editing) {
+      error = "";
+      const r = await change(editing.id, draft);
+      if (r) error = r;
+      else stopEdit();
+      input?.focus();
+      return;
+    }
     const text = draft.trim();
     if (!text || keyChanged || (offline && secretMode)) return;
     error = "";
@@ -527,10 +585,19 @@
           <div class="bubble secret">
             🔒 ข้อความลับ · {m.status === "read" ? "เปิดอ่านแล้ว ลบจากทั้งสองเครื่อง" : "รอเปิดอ่าน"}
           </div>
+        {:else if m.unsent}
+          <div class="bubble unsent">{m.outgoing ? "คุณยกเลิกการส่งข้อความนี้" : `${contact.name} ยกเลิกการส่งข้อความนี้`}</div>
+          <span class="meta" class:bad={m.change === "refused"}>
+            {time(m.created_at)}{#if m.change === "pending"} · รอส่งการยกเลิก{:else if m.change === "refused"} · อีกฝ่ายใช้แอปรุ่นเก่า ยังเห็นข้อความเดิม{/if}
+          </span>
         {:else}
           {#if m.reply}
             {@const o = byId.get(m.reply.id)}
-            {#if o && canQuote(o)}
+            {#if m.reply.text === "" || o?.unsent}
+              <div class="quote gone">
+                <span class="qnote">ข้อความเดิมถูกยกเลิกแล้ว</span>
+              </div>
+            {:else if o && canQuote(o)}
               <button type="button" class="quote" onclick={() => bringIntoView(o.id, true)} aria-label="ตอบกลับ {o.outgoing ? 'ข้อความของคุณ' : contact.name}: {o.body} (กดเพื่อไปที่ข้อความนั้น)">
                 <b>{o.outgoing ? "คุณ" : contact.name}</b>
                 <span class="qtext">{o.body}</span>
@@ -552,6 +619,8 @@
             {/if}
             {#if m.auto}<span class="auto">ตอบกลับอัตโนมัติ ·</span>{/if}
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
+            {#if m.edited}<span class="edited">· แก้ไขแล้ว</span>{/if}
+            {#if m.change === "pending"}<span>· รอส่งการแก้ไข</span>{:else if m.change === "refused"}<span class="refused">· อีกฝ่ายใช้แอปรุ่นเก่า ยังเห็นข้อความเดิม</span>{/if}
             {#if canQuote(m) && !secretMode && !keyChanged}
               <button type="button" class="link reply" aria-label="ตอบกลับข้อความนี้" onclick={() => startReply(m)}>ตอบกลับ</button>
               <button
@@ -560,6 +629,21 @@
                 aria-label="แสดงความรู้สึกต่อข้อความนี้"
                 aria-expanded={picking === m.id}
                 onclick={() => (picking = picking === m.id ? null : m.id)}>แสดงความรู้สึก</button>
+            {/if}
+            {#if canEdit(m) && confirming !== m.id}
+              <button type="button" class="link reply" aria-label="แก้ไขข้อความนี้" onclick={() => startEdit(m)}>แก้ไข</button>
+            {/if}
+            {#if canUnsend(m)}
+              {#if confirming === m.id}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <span class="confirm" onkeydown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); confirming = null; } }}>
+                  ยกเลิกการส่งทั้งสองเครื่อง?
+                  <button type="button" class="link danger" onclick={() => unsend(m)}>ยืนยันยกเลิกการส่ง</button>
+                  <button type="button" class="link" onclick={() => (confirming = null)}>ไม่</button>
+                </span>
+              {:else}
+                <button type="button" class="link reply" aria-label="ยกเลิกการส่งข้อความนี้" onclick={() => { confirming = m.id; tick().then(() => document.querySelector<HTMLElement>(`li[data-id="${m.id}"] .confirm .danger`)?.focus()); }}>ยกเลิกการส่ง</button>
+              {/if}
             {/if}
             {#if m.outgoing && m.status === "queued"}
               <button type="button" class="link" aria-label="ยกเลิกข้อความที่รอส่ง" onclick={() => cancel(m.id)}>ยกเลิก</button>
@@ -611,6 +695,12 @@
     </div>
   {/if}
 
+  {#if editing}
+    <div class="replying" role="group" aria-label="กำลังแก้ไขข้อความ">
+      <span class="qtext one"><b>กำลังแก้ไขข้อความ</b> Enter เพื่อบันทึก · Esc เพื่อยกเลิก</span>
+      <button type="button" class="link" aria-label="ยกเลิกการแก้ไข" onclick={() => { stopEdit(); input?.focus(); }}>✕</button>
+    </div>
+  {/if}
   {#if replyTo}
     <div class="replying" role="group" aria-label="กำลังตอบกลับ">
       <span class="qtext one"><b>ตอบกลับ {replyTo.outgoing ? "ข้อความของคุณ" : contact.name}:</b> {replyTo.body}</span>
@@ -640,6 +730,10 @@
           e.preventDefault();
           e.stopPropagation();
           dropPasted();
+        } else if (e.key === "Escape" && editing) {
+          e.preventDefault();
+          e.stopPropagation();
+          stopEdit();
         } else if (e.key === "Escape" && replyTo) {
           e.preventDefault();
           e.stopPropagation();
@@ -653,13 +747,13 @@
       class:on={secretMode}
       aria-label="ข้อความลับ อ่านแล้วลบ"
       aria-pressed={secretMode}
-      disabled={keyChanged || offline}
+      disabled={keyChanged || offline || !!editing}
       title={offline ? "ข้อความลับส่งได้เฉพาะตอนอีกฝ่ายออนไลน์" : undefined}
       onclick={() => (secretMode = !secretMode)}
     >
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 018 0v3"></path></svg>
     </button>
-    <button type="submit" class="btn primary send" disabled={keyChanged || (!draft.trim() && !pasted)}>ส่ง</button>
+    <button type="submit" class="btn primary send" disabled={keyChanged || (!editing && !draft.trim() && !pasted)}>{editing ? "บันทึก" : "ส่ง"}</button>
   </form>
   {#if error}<p class="err pad" role="alert">{error}</p>{/if}
 </section>
@@ -881,6 +975,28 @@
   .msgs li:focus-within .reply,
   .msgs li.picking .reply {
     opacity: 1;
+  }
+  .bubble.unsent,
+  .me .bubble.unsent {
+    background: none;
+    border: 1px dashed var(--line2);
+    color: var(--muted);
+    font-style: italic;
+  }
+  .edited {
+    font-style: italic;
+  }
+  .refused {
+    color: var(--warn);
+  }
+  .confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--soft);
+  }
+  .link.danger {
+    color: var(--danger);
   }
   .picker {
     display: flex;

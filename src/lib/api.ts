@@ -62,6 +62,14 @@ export interface Message {
   reply?: { id: string; mine: boolean; text: string } | null;
   /** Reactions under the message: ours and the contact's (one each). */
   reactions?: { mine: string | null; theirs: string | null } | null;
+  /** Edited after it was sent (shown as "แก้ไขแล้ว"). */
+  edited?: boolean;
+  /** Taken back by its writer: the body is empty. */
+  unsent?: boolean;
+  /** Ours: our edit or unsend is waiting, or the other app is too old. */
+  change?: "pending" | "refused" | null;
+  /** Ours, sent: edit and unsend show until this time (ms). */
+  editable_until?: number | null;
 }
 
 /** Away and its auto-reply (`away_state`, `set_away`, the `away` event). */
