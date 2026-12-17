@@ -56,6 +56,11 @@ use zeroize::Zeroizing;
 
 const POLL: Duration = Duration::from_millis(50);
 
+/// "Typing" repeated sooner than this for the same contact is not sent.
+pub const TYPING_EVERY: Duration = Duration::from_secs(2);
+/// How long a "typing" shows without a new one (the UI's timer).
+pub const TYPING_SHOWN_FOR: Duration = Duration::from_secs(6);
+
 /// The queue pump also wakes this often by itself, as a safety net for
 /// retries that no presence change triggers.
 const PUMP_EVERY: Duration = Duration::from_secs(30);
@@ -168,6 +173,13 @@ pub enum UiEvent {
         id: MessageId,
         mine: bool,
         emoji: Option<String>,
+    },
+    /// The contact started (`true`, repeated while they type) or stopped
+    /// typing to us. The UI stops showing it by itself after
+    /// [`TYPING_SHOWN_FOR`] without a new one.
+    Typing {
+        contact: ContactId,
+        typing: bool,
     },
     /// One of our messages changed status (delivered, read, failed).
     Status {
@@ -345,6 +357,10 @@ struct Inner {
     flushing: Mutex<HashSet<ContactId>>,
     /// Queue worker threads still running.
     workers: AtomicUsize,
+    /// Tell contacts when we type (a setting, on by default).
+    share_typing: AtomicBool,
+    /// When "typing" last went to each contact.
+    typing_sent: Mutex<HashMap<ContactId, Instant>>,
     /// What we offer in handshakes: everything, except in tests that act
     /// as an older build.
     caps: Mutex<Capabilities>,
@@ -414,6 +430,8 @@ impl Messenger {
             wake: Mutex::new(wake_tx),
             flushing: Mutex::new(HashSet::new()),
             workers: AtomicUsize::new(0),
+            share_typing: AtomicBool::new(true),
+            typing_sent: Mutex::new(HashMap::new()),
             caps: Mutex::new(Capabilities::ALL),
             #[cfg(test)]
             hook: Mutex::new(None),
@@ -527,6 +545,54 @@ impl Messenger {
     /// Hidden from the radar: only verified contacts may connect in.
     pub fn set_hidden(&self, hidden: bool) {
         self.inner.hidden.store(hidden, Ordering::SeqCst);
+    }
+
+    /// Whether contacts are told when we type.
+    pub fn set_share_typing(&self, on: bool) {
+        self.inner.share_typing.store(on, Ordering::SeqCst);
+    }
+
+    /// Tell `to` that we are typing to them, or stopped. Best effort and
+    /// live only: sent over a channel already open to them, if their app
+    /// supports it; never dialled for, stored or queued, and never an
+    /// error. Not sent when sharing is off, or while hidden to a contact
+    /// that is not verified. A "typing" within [`TYPING_EVERY`] of the
+    /// last one to the same contact is skipped.
+    pub fn set_typing(&self, to: ContactId, typing: bool) {
+        let inner = &self.inner;
+        if !inner.share_typing.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(c) = lock(&inner.book).get(to).cloned() else {
+            return;
+        };
+        if inner.hidden.load(Ordering::SeqCst) && c.state != TrustState::Verified {
+            return;
+        }
+        {
+            let mut sent = lock(&inner.typing_sent);
+            if typing {
+                let now = Instant::now();
+                if sent
+                    .get(&to)
+                    .is_some_and(|t| now.duration_since(*t) < TYPING_EVERY)
+                {
+                    return;
+                }
+                sent.insert(to, now);
+            } else {
+                sent.remove(&to);
+            }
+        }
+        let Some(s) = lock(&inner.sessions).get(&c.key).cloned() else {
+            return;
+        };
+        if s.alive.load(Ordering::SeqCst)
+            && s.peer.negotiated.supports(Capabilities::TYPING)
+            && inner.may_send_over(to, &s.peer.key)
+        {
+            let _ = s.send(&Wire::Typing { typing });
+        }
     }
 
     // ----- profiles -------------------------------------------------------
@@ -1522,6 +1588,10 @@ impl Inner {
             | Wire::FilePause { .. }
             | Wire::FileResume { .. }
             | Wire::FileCancel { .. }) => self.file_wire(s, from, w),
+            Wire::Typing { typing } => self.emit(UiEvent::Typing {
+                contact: from,
+                typing,
+            }),
             Wire::React { id, emoji } => {
                 // Ours to show only: a known reaction, to a message of this
                 // conversation. Others (a newer build's emoji, another

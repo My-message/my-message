@@ -1074,13 +1074,16 @@ fn s(e: &str) -> Option<String> {
     Some(e.into())
 }
 
+/// A node whose app is from before `cap`.
+fn node_without(name: &str, cap: Capabilities) -> Node {
+    let n = node(name);
+    *lock(&n.m.inner.caps) = Capabilities(Capabilities::ALL.0 & !cap.0);
+    n
+}
+
 /// A node whose app is from before reactions.
 fn old_node(name: &str) -> Node {
-    let n = node(name);
-    let mut caps = lock(&n.m.inner.caps);
-    *caps = Capabilities(Capabilities::ALL.0 & !Capabilities::REACTIONS.0);
-    drop(caps);
-    n
+    node_without(name, Capabilities::REACTIONS)
 }
 
 #[test]
@@ -1216,4 +1219,91 @@ fn an_older_app_online_is_refused_and_one_offline_drops_the_reaction() {
         lock(&a.m.inner.db).pending_reaction_count(b_at_a).unwrap(),
         0
     );
+}
+
+// ----- typing --------------------------------------------------------------
+
+fn typing_event(n: &Node, within: Duration) -> Option<(ContactId, bool)> {
+    match n.wait(within, |e| matches!(e, UiEvent::Typing { .. })) {
+        Some(UiEvent::Typing { contact, typing }) => Some((contact, typing)),
+        _ => None,
+    }
+}
+
+/// `a` and `b` with a channel open between them (b wrote to a).
+fn talking() -> (Node, Node, ContactId, ContactId) {
+    let (a, b, b_at_a, a_at_b) = pair();
+    b.m.send_text(a_at_b, "สวัสดีครับ").unwrap();
+    next_message(&a);
+    b.drain();
+    (a, b, b_at_a, a_at_b)
+}
+
+#[test]
+fn typing_reaches_the_other_side_live_and_is_never_kept() {
+    let (a, b, b_at_a, a_at_b) = talking();
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC * 2), Some((a_at_b, true)));
+    // Repeated too soon: not sent again.
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC / 2), None);
+    a.m.set_typing(b_at_a, false);
+    assert_eq!(typing_event(&b, SEC * 2), Some((a_at_b, false)));
+    // After a stop, typing again goes at once.
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC * 2), Some((a_at_b, true)));
+
+    // Nothing stored or queued on either side.
+    assert_eq!(a.m.conversation(b_at_a).unwrap().len(), 1);
+    assert_eq!(b.m.conversation(a_at_b).unwrap().len(), 1);
+    assert_eq!(a.m.pending(b_at_a), 0);
+    assert!(
+        b.wait(SEC / 2, |e| matches!(e, UiEvent::Message(_)))
+            .is_none(),
+        "typing is not a message"
+    );
+}
+
+#[test]
+fn typing_is_not_dialled_for() {
+    let (a, b, b_at_a, _) = pair();
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC), None);
+    assert!(lock(&a.m.inner.sessions).is_empty(), "no channel opened");
+}
+
+#[test]
+fn typing_stays_quiet_when_switched_off_or_hidden_from_the_unverified() {
+    let (a, b, b_at_a, a_at_b) = talking();
+    a.m.set_share_typing(false);
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC), None);
+
+    // Still shows theirs.
+    b.m.set_typing(a_at_b, true);
+    assert_eq!(typing_event(&a, SEC * 2), Some((b_at_a, true)));
+
+    a.m.set_share_typing(true);
+    a.m.set_hidden(true);
+    a.m.set_typing(b_at_a, false);
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC), None, "hidden: b is not verified");
+    a.m.mark_verified(b_at_a).unwrap();
+    a.m.set_typing(b_at_a, false);
+    assert_eq!(typing_event(&b, SEC * 2), Some((a_at_b, false)));
+}
+
+#[test]
+fn an_older_app_gets_no_typing() {
+    let (a, b) = (node("a"), node_without("b", Capabilities::TYPING));
+    let b_at_a = a.sees(&b, "Somying");
+    let a_at_b = b.sees(&a, "Somchai");
+    b.m.send_text(a_at_b, "รุ่นเก่าครับ").unwrap();
+    next_message(&a);
+    b.drain();
+    a.m.set_typing(b_at_a, true);
+    assert_eq!(typing_event(&b, SEC), None);
+    // The channel is still fine.
+    a.m.send_text(b_at_a, "ได้ครับ").unwrap();
+    next_message(&b);
 }

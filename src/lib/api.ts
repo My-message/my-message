@@ -122,6 +122,8 @@ export interface Settings {
   hidden: boolean;
   notifications: boolean;
   lock_idle: boolean;
+  /** Tell others when we type (on by default). */
+  share_typing: boolean;
   has_pin: boolean;
   retention_days: number | null;
   download_dir: string;

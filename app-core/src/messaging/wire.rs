@@ -154,6 +154,11 @@ pub enum Wire {
         id: [u8; 16],
         emoji: String,
     },
+    /// The sender is typing to us (repeated while they type) or stopped.
+    /// Live only: never stored or queued.
+    Typing {
+        typing: bool,
+    },
     /// A type from a newer build.
     #[serde(other)]
     Unknown,
@@ -295,6 +300,8 @@ mod tests {
                 id: [1; 16],
                 emoji: String::new(),
             },
+            Wire::Typing { typing: true },
+            Wire::Typing { typing: false },
         ];
         for w in all {
             let bytes = w.encode();
@@ -398,6 +405,7 @@ mod tests {
     fn reactions_are_a_capability_and_long_ones_are_rejected() {
         use crate::channel::Capabilities;
         assert!(Capabilities::ALL.contains(Capabilities::REACTIONS));
+        assert!(Capabilities::ALL.contains(Capabilities::TYPING));
         assert!(REACTION_EMOJI.iter().all(|e| e.len() <= MAX_REACTION_BYTES));
         let long = Wire::React {
             id: [1; 16],

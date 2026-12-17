@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { call, inTauri, on, why, type AwayState, type Contact, type Me, type Message, type Transfer } from "../api";
   import Away from "./Away.svelte";
   import { pickFiles } from "../pick";
@@ -45,6 +46,20 @@
   let narrow = $state(false);
 
   const current = $derived(contacts.find((c) => c.id === selected) ?? null);
+
+  // Who is typing to us. Each "typing" shows for 6 s unless another comes.
+  let typing = $state<Record<number, boolean>>({});
+  const typingTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  function setTyping(contact: number, on: boolean) {
+    clearTimeout(typingTimers.get(contact));
+    typingTimers.delete(contact);
+    if (on) typingTimers.set(contact, setTimeout(() => setTyping(contact, false), 6000));
+    if (on !== !!typing[contact]) typing = { ...typing, [contact]: on };
+  }
+  // Gone offline: not typing any more.
+  $effect(() => {
+    for (const c of contacts) if (c.presence === "offline" && untrack(() => typing[c.id])) setTyping(c.id, false);
+  });
   const shown = $derived(
     current
       ? [...messages, ...(secrets[current.id] ?? [])].sort((a, b) => a.created_at - b.created_at)
@@ -139,7 +154,11 @@
     const offs = [
       on<any>("core", (p) => {
         switch (p.kind) {
+          case "typing":
+            setTyping(p.contact, p.typing);
+            break;
           case "message":
+            if (!p.message.outgoing) setTyping(p.message.contact, false);
             if (p.message.contact === selected) {
               messages = [...messages, p.message];
               markRead();
@@ -511,6 +530,7 @@
         dropping={dropTarget === current.id}
         {send}
         {react}
+        typing={!!typing[current.id]}
         {sendSecret}
         {attach}
         verify={() => openVerify(current!.id)}

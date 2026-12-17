@@ -178,6 +178,7 @@ const settings = {
   hidden: false,
   notifications: true,
   lock_idle: false,
+  share_typing: true,
   has_pin: false,
   retention_days: null as number | null,
   download_dir: "C:\\Users\\me\\Downloads",
@@ -253,6 +254,11 @@ const handlers: Record<string, (a: any) => any> = {
       }, ms);
     step("sent", 50);
     step("delivered", 400);
+    // วิทยา starts typing an answer, then thinks better of it.
+    if (a.contact === 2) {
+      setTimeout(() => emit("core", { kind: "typing", contact: 2, typing: true }), 700);
+      setTimeout(() => emit("core", { kind: "typing", contact: 2, typing: false }), 4000);
+    }
     // นภา is away: her app answers the first message by itself.
     if (c.presence === "away" && !napaAnswered) {
       napaAnswered = true;
@@ -263,6 +269,10 @@ const handlers: Record<string, (a: any) => any> = {
       }, 600);
     }
     return m;
+  },
+  // What the core would send; tests read `mock.typingSent`.
+  typing: (a) => {
+    if (settings.share_typing) typingSent.push({ contact: a.contact, typing: a.typing });
   },
   react: (a) => {
     if (a.emoji != null && !REACTIONS.includes(a.emoji)) throw "ใช้ได้เฉพาะอีโมจิที่มีให้เลือก";
@@ -457,7 +467,10 @@ const handlers: Record<string, (a: any) => any> = {
   open_chat: (a) => emit("open-chat", a.contact),
 };
 
+const typingSent: { contact: number; typing: boolean }[] = [];
+
 export const mock = {
+  typingSent,
   async invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
     const h = handlers[cmd];
     if (!h) throw `mock: no command ${cmd}`;

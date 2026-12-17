@@ -55,6 +55,7 @@ pub mod keys {
     pub const NOTIFY: &str = "ui.notifications";
     pub const PIN: &str = "ui.lock_pin";
     pub const LOCK_IDLE: &str = "ui.lock_idle";
+    pub const SHARE_TYPING: &str = "ui.share_typing";
     pub const INTERFACE: &str = "net.interface";
     pub const TARGETS: &str = "net.targets";
     pub const AWAY: &str = "away.on";
@@ -193,6 +194,8 @@ impl Core {
             .set_auto_accept(auto.then(|| self.download_dir()));
         let hidden = self.flag(keys::HIDDEN, false);
         self.messenger.set_hidden(hidden);
+        self.messenger
+            .set_share_typing(self.flag(keys::SHARE_TYPING, true));
         if let Some(d) = self.dir.get() {
             let _ = d.set_hidden(hidden);
             self.share_verified(&d);

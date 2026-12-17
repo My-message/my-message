@@ -361,6 +361,16 @@ fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
         .collect())
 }
 
+/// We are typing to `contact`, or stopped. Best effort: never an error.
+#[tauri::command]
+async fn typing(app: AppHandle, contact: u64, typing: bool) -> Res<()> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || c.messenger.set_typing(ContactId(contact), typing))
+        .await
+        .map_err(err)
+}
+
 /// React to a message with one of the offered emoji; none takes ours back.
 #[tauri::command]
 async fn react(app: AppHandle, id: String, emoji: Option<String>) -> Res<()> {
@@ -929,6 +939,7 @@ fn settings(s: State<'_, Shared>) -> Res<Value> {
         "hidden": c.flag(keys::HIDDEN, false),
         "notifications": c.flag(keys::NOTIFY, true),
         "lock_idle": c.flag(keys::LOCK_IDLE, false),
+        "share_typing": c.flag(keys::SHARE_TYPING, true),
         "has_pin": c.setting(keys::PIN).is_some(),
         "retention_days": c.messenger.retention_days().map_err(err)?,
         "download_dir": c.download_dir().display().to_string(),
@@ -953,6 +964,7 @@ fn set_flag(s: State<'_, Shared>, key: String, on: bool) -> Res<()> {
         "hidden" => keys::HIDDEN,
         "notifications" => keys::NOTIFY,
         "lock_idle" => keys::LOCK_IDLE,
+        "share_typing" => keys::SHARE_TYPING,
         _ => return Err("unknown setting".into()),
     };
     c.messenger
@@ -1309,6 +1321,10 @@ fn forward_events(app: AppHandle, c: Arc<Core>) {
                 }
                 // Ours: into the chat like a message we sent, no notification.
                 UiEvent::AutoReplied(m) => json!({ "kind": "message", "message": message(m) }),
+                // Live only: never notified or stored.
+                UiEvent::Typing { contact, typing } => {
+                    json!({ "kind": "typing", "contact": contact.0, "typing": typing })
+                }
                 // Never notified, and never counted as unread.
                 UiEvent::Reaction {
                     contact,
@@ -1551,6 +1567,7 @@ pub fn run() {
             conversation,
             send_text,
             react,
+            typing,
             send_text_many,
             send_files_many,
             send_pasted_image,

@@ -12,6 +12,7 @@
     dropping = false,
     send,
     react,
+    typing = false,
     sendSecret,
     attach,
     verify,
@@ -33,6 +34,8 @@
     send: (text: string, replyTo?: string) => Promise<string | null>;
     /** React to a message with an emoji; `null` takes ours back. */
     react: (id: string, emoji: string | null) => Promise<string | null>;
+    /** The contact is typing to us right now. */
+    typing?: boolean;
     sendSecret: (text: string) => Promise<string | null>;
     attach: () => void;
     verify: () => void;
@@ -164,6 +167,28 @@
     tick().then(() => input?.focus());
   }
 
+  // Our "typing" to the contact: repeated every 3 s while we type, and a
+  // stop once when the draft empties, is sent, turns secret, or the chat
+  // changes. Never for secrets, offline people or a changed key.
+  let typingTo: number | null = null;
+  let typingAt = 0;
+  function typed() {
+    if (!draft.trim() || secretMode || offline || keyChanged) return stopTyping();
+    const now = Date.now();
+    if (typingTo === contact.id && now - typingAt < 3000) return;
+    if (typingTo !== null && typingTo !== contact.id) stopTyping();
+    typingTo = contact.id;
+    typingAt = now;
+    call("typing", { contact: contact.id, typing: true }).catch(() => {});
+  }
+  function stopTyping() {
+    if (typingTo === null) return;
+    call("typing", { contact: typingTo, typing: false }).catch(() => {});
+    typingTo = null;
+    typingAt = 0;
+  }
+  $effect(() => () => stopTyping());
+
   // Reactions: the six offered, and the message whose picker is open.
   const EMOJI = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
   let picking = $state<string | null>(null);
@@ -193,7 +218,7 @@
 
   // A secret answers nothing: secret mode drops the reply.
   $effect(() => {
-    if (secretMode) untrack(() => ((replyTo = null), (picking = null)));
+    if (secretMode) untrack(() => ((replyTo = null), (picking = null), stopTyping()));
   });
   let list: HTMLElement | undefined = $state();
   let input: HTMLInputElement | undefined = $state();
@@ -346,6 +371,7 @@
     replyTo = null;
     picking = null;
     untrack(() => {
+      stopTyping();
       dropPasted();
       if (finding) {
         finding = false;
@@ -373,6 +399,7 @@
       draft = "";
       secretMode = false;
       replyTo = null;
+      stopTyping();
     }
     input?.focus();
   }
@@ -387,7 +414,12 @@
     <Avatar name={contact.name} avatar={contact.avatar} kp={contact.keyprint} state={contact.state} size={44} corner />
     <div class="who">
       <h2>{contact.name}</h2>
-      <span class="mono sub">{contact.host ?? "ออฟไลน์"} · {contact.fingerprint.split(" ").slice(0, 3).join("·")}</span>
+      {#if typing}
+        <span class="sub typing" aria-hidden="true">กำลังพิมพ์…</span>
+      {:else}
+        <span class="mono sub">{contact.host ?? "ออฟไลน์"} · {contact.fingerprint.split(" ").slice(0, 3).join("·")}</span>
+      {/if}
+      <span class="sr" role="status">{typing ? `${contact.name} กำลังพิมพ์` : ""}</span>
     </div>
     <span class="state" style="color:{STATE[contact.state].color}">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"></path></svg>
@@ -595,6 +627,7 @@
       id="msg"
       bind:this={input}
       bind:value={draft}
+      oninput={typed}
       class="field"
       class:secretfield={secretMode}
       disabled={keyChanged}
@@ -755,6 +788,10 @@
     margin: 0;
     font-size: 16px;
     font-weight: 600;
+  }
+  .typing {
+    color: var(--accent);
+    font-style: italic;
   }
   .sub {
     font-size: 12px;
