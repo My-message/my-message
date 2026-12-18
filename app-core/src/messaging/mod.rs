@@ -738,6 +738,11 @@ impl Messenger {
         lock(&self.inner.db).conversation(id)
     }
 
+    /// One stored message, in whichever chat it is.
+    pub fn message(&self, id: MessageId) -> Result<Option<StoredMessage>, DbError> {
+        lock(&self.inner.db).message(id)
+    }
+
     /// Stored messages containing `needle`, newest first; see
     /// [`Database::search_messages`] for how text matches.
     pub fn search(

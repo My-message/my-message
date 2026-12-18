@@ -3,6 +3,7 @@
 
 mod core;
 mod pasted;
+mod pins;
 mod quiet;
 mod search;
 
@@ -360,6 +361,7 @@ fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
     c.unlocked()?;
     let contact = ContactId(contact);
     let mut reactions = c.messenger.reactions(contact).map_err(err)?;
+    let pins = pins::parse(c.setting(&pins::key(contact.0)).as_deref());
     Ok(c.messenger
         .conversation(contact)
         .map_err(err)?
@@ -369,9 +371,50 @@ fn conversation(s: State<'_, Shared>, contact: u64) -> Res<Vec<Value>> {
             if let Some(r) = reactions.remove(&m.id) {
                 v["reactions"] = json!({ "mine": r.mine, "theirs": r.theirs });
             }
+            // An unsent message keeps no pin: it has nothing to show.
+            if !m.edit.unsent
+                && let Some(at) = pins.get(&m.id.to_ulid_string())
+            {
+                v["pinned_at"] = json!(at);
+            }
             v
         })
         .collect())
+}
+
+/// Pin (`on`) or unpin a message on this device. Returns when it was
+/// pinned, or null.
+#[tauri::command]
+fn pin_message(s: State<'_, Shared>, id: String, on: bool) -> Res<Value> {
+    let c = core(&s)?;
+    c.unlocked()?;
+    let m = c
+        .messenger
+        .message(message_id(&id)?)
+        .map_err(err)?
+        .ok_or("ไม่พบข้อความ")?;
+    if on && m.edit.unsent {
+        return Err("ปักหมุดข้อความที่ยกเลิกการส่งแล้วไม่ได้".into());
+    }
+    let key = pins::key(m.contact.0);
+    // Pins of messages that are gone no longer count against the limit.
+    let shown: HashSet<String> = c
+        .messenger
+        .conversation(m.contact)
+        .map_err(err)?
+        .iter()
+        .filter(|x| !x.edit.unsent)
+        .map(|x| x.id.to_ulid_string())
+        .collect();
+    let now_pins = pins::live(pins::parse(c.setting(&key).as_deref()), |p| {
+        shown.contains(p)
+    });
+    let ulid = m.id.to_ulid_string();
+    let p = pins::set(now_pins, &ulid, on, now_ms())?;
+    c.messenger
+        .set_setting(&key, Some(&pins::encode(&p)))
+        .map_err(err)?;
+    Ok(p.get(&ulid).map_or(Value::Null, |at| json!(at)))
 }
 
 fn edit_error(e: app_core::messaging::SendError) -> String {
@@ -1754,6 +1797,7 @@ pub fn run() {
             set_dnd,
             set_mute,
             forward_file,
+            pin_message,
             send_text_many,
             send_files_many,
             send_pasted_image,

@@ -16,6 +16,7 @@
     send,
     react,
     change,
+    pin,
     mute,
     forward,
     typing = false,
@@ -42,6 +43,8 @@
     react: (id: string, emoji: string | null) => Promise<string | null>;
     /** Edit one of our messages (`null` unsends it). */
     change: (id: string, body: string | null) => Promise<string | null>;
+    /** Pin (`true`) or unpin a message on this device. */
+    pin: (id: string, on: boolean) => Promise<string | null>;
     /** Open the forward window for a message or a file. */
     forward: (what: Forwarding) => void;
     /** Mute this person until a time, for good, or (both empty) unmute. */
@@ -172,6 +175,20 @@
   let replyTo = $state<Message | null>(null);
   const byId = $derived(new Map(messages.map((m) => [m.id, m])));
   const canQuote = (m: Message) => !m.secret && !!m.body;
+
+  // Pins (on this device only), newest first. Named `pins`: `pinned`
+  // means the list is stuck to the bottom.
+  const pins = $derived(
+    messages.filter((m) => m.pinned_at && !m.unsent && !m.secret).sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0)),
+  );
+  let pinAt = $state(0);
+  const shownPin = $derived(pins.length ? pins[Math.min(pinAt, pins.length - 1)] : null);
+  async function togglePin(m: Message, on: boolean) {
+    error = "";
+    const r = await pin(m.id, on);
+    if (r) error = r;
+    else if (on) pinAt = 0;
+  }
 
   function startReply(m: Message) {
     if (!canQuote(m) || secretMode || keyChanged) return;
@@ -436,6 +453,7 @@
     picking = null;
     editing = null;
     confirming = null;
+    pinAt = 0;
     kept = "";
     untrack(() => {
       stopTyping();
@@ -526,6 +544,21 @@
     </span>
   </header>
 
+  {#if shownPin}
+    {@const p = shownPin}
+    <div class="pinbar" role="region" aria-label="ข้อความที่ปักหมุด">
+      <span aria-hidden="true">📌</span>
+      <button type="button" class="ptext" onclick={() => bringIntoView(p.id, true)} aria-label="ไปที่ข้อความที่ปักหมุด: {p.body}">
+        <b>{p.outgoing ? "คุณ" : contact.name}</b>
+        <span>{p.body}</span>
+      </button>
+      <span class="pcount">{Math.min(pinAt, pins.length - 1) + 1}/{pins.length}</span>
+      {#if pins.length > 1}
+        <button type="button" class="link" aria-label="หมุดถัดไป" onclick={() => (pinAt = (Math.min(pinAt, pins.length - 1) + 1) % pins.length)}>▾</button>
+      {/if}
+      <button type="button" class="link" aria-label="เลิกปักหมุดข้อความที่แสดงในแถบ" onclick={() => togglePin(p, false)}>เลิกปักหมุด</button>
+    </div>
+  {/if}
   {#if keyChanged}
     <div class="banner red" role="alert">
       <span><b>กุญแจของ {contact.name} เปลี่ยน</b> อาจลงแอปใหม่ หรือมีคนปลอมตัว หยุดส่งข้อความไว้ก่อนจนกว่าจะยืนยันใหม่</span>
@@ -665,7 +698,15 @@
             {#if m.auto}<span class="auto">ตอบกลับอัตโนมัติ ·</span>{/if}
             {time(m.created_at)}{m.outgoing ? ` · ${statusText[m.status]}` : ""}
             {#if m.edited}<span class="edited">· แก้ไขแล้ว</span>{/if}
+            {#if m.pinned_at}<span class="pinmark" title="ปักหมุดไว้">📌<span class="sr">ปักหมุดไว้</span></span>{/if}
             {#if m.change === "pending"}<span>· รอส่งการแก้ไข</span>{:else if m.change === "refused"}<span class="refused">· อีกฝ่ายใช้แอปรุ่นเก่า ยังเห็นข้อความเดิม</span>{/if}
+            {#if canQuote(m)}
+              {#if m.pinned_at}
+                <button type="button" class="link reply" aria-label="เลิกปักหมุดข้อความนี้" onclick={() => togglePin(m, false)}>เลิกปักหมุด</button>
+              {:else}
+                <button type="button" class="link reply" aria-label="ปักหมุดข้อความนี้" onclick={() => togglePin(m, true)}>ปักหมุด</button>
+              {/if}
+            {/if}
             {#if canQuote(m) && !secretMode && !keyChanged}
               <button type="button" class="link reply" aria-label="ตอบกลับข้อความนี้" onclick={() => startReply(m)}>ตอบกลับ</button>
               <button type="button" class="link reply" aria-label="ส่งต่อข้อความนี้" onclick={() => forward({ kind: "text", body: m.body })}>ส่งต่อ</button>
@@ -940,6 +981,41 @@
   .anchor {
     position: relative;
     margin-left: auto;
+  }
+  .pinbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 24px 0;
+    padding: 6px 12px;
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    background: var(--card);
+    font-size: 13px;
+  }
+  .ptext {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    text-align: left;
+    font: inherit;
+  }
+  .ptext span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pcount {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .pinmark {
+    margin-left: 2px;
   }
   .icon.bell {
     width: 36px;

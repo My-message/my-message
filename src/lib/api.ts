@@ -64,6 +64,8 @@ export interface Message {
   reply?: { id: string; mine: boolean; text: string } | null;
   /** Reactions under the message: ours and the contact's (one each). */
   reactions?: { mine: string | null; theirs: string | null } | null;
+  /** Pinned on this device: when (ms). */
+  pinned_at?: number | null;
   /** Edited after it was sent (shown as "แก้ไขแล้ว"). */
   edited?: boolean;
   /** Taken back by its writer: the body is empty. */

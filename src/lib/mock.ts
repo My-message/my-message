@@ -151,7 +151,8 @@ let napaAnswered = false;
 chats[2].push({ ...msg(2, true, AWAY_DEFAULT, 30), auto: true, editable_until: null });
 // วิทยา edited one message and took back another.
 chats[2].push(
-  { ...msg(2, false, "ไฟล์อยู่ในไดรฟ์กลาง โฟลเดอร์ IT", 29), edited: true },
+  // Pinned earlier on this device.
+  { ...msg(2, false, "ไฟล์อยู่ในไดรฟ์กลาง โฟลเดอร์ IT", 29), edited: true, pinned_at: now - 20 * min },
   { ...msg(2, false, "", 28), unsent: true },
 );
 
@@ -323,6 +324,20 @@ const handlers: Record<string, (a: any) => any> = {
       const id = handlers.send_files({ contact, paths: a.paths });
       return { contact, ok: true, id, waiting: c.composer === "offline" };
     }),
+  // As the core does: on this device only, at most 10 per chat.
+  pin_message: (a) => {
+    const m = Object.values(chats)
+      .flat()
+      .find((m) => m.id === a.id && !m.secret);
+    if (!m) throw "ไม่พบข้อความ";
+    if (a.on && m.unsent) throw "ปักหมุดข้อความที่ยกเลิกการส่งแล้วไม่ได้";
+    if (!a.on) m.pinned_at = null;
+    else if (!m.pinned_at) {
+      if (chats[m.contact].filter((x) => x.pinned_at && !x.unsent).length >= 10) throw "ปักหมุดได้ไม่เกิน 10 ข้อความต่อแชท เลิกปักหมุดข้อความเก่าก่อน";
+      m.pinned_at = Date.now();
+    }
+    return m.pinned_at ?? null;
+  },
   // As the core does: only finished files still on disk ("ย้าย" in the
   // name stands for one that was moved).
   forward_file: (a) => {
@@ -347,7 +362,7 @@ const handlers: Record<string, (a: any) => any> = {
     const m = ownMessage(a.id);
     if (m.status === "queued" || m.status === "failed") throw "แก้ไขข้อความนี้ไม่ได้";
     mayChange(m);
-    Object.assign(m, { body: "", unsent: true, edited: false, reply: null, reactions: null, editable_until: null });
+    Object.assign(m, { body: "", unsent: true, edited: false, reply: null, reactions: null, editable_until: null, pinned_at: null });
     for (const x of chats[m.contact]) if (x.reply?.id === m.id) x.reply = { ...x.reply, text: "" };
     emit("core", { kind: "changed", message: m });
     return m;

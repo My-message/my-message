@@ -199,7 +199,7 @@
             break;
           // Edited or unsent: replaced in place, never notified.
           case "changed":
-            messages = messages.map((m) => (m.id === p.message.id ? { ...p.message, reactions: p.message.unsent ? null : m.reactions } : m));
+            messages = messages.map((m) => (m.id === p.message.id ? keep(m, p.message) : m));
             loadContacts();
             break;
           case "message":
@@ -429,11 +429,27 @@
     }
   }
 
+  /** A changed message, keeping what only this screen knows (reactions
+   * and its pin); an unsent one keeps neither. */
+  const keep = (old: Message, m: Message): Message =>
+    m.unsent ? { ...m, reactions: null, pinned_at: null } : { ...m, reactions: old.reactions, pinned_at: old.pinned_at };
+
+  /** Pin or unpin a message on this device: null, or what went wrong. */
+  async function pin(id: string, on: boolean) {
+    try {
+      const at = await call<number | null>("pin_message", { id, on });
+      messages = messages.map((m) => (m.id === id ? { ...m, pinned_at: at } : m));
+      return null;
+    } catch (e) {
+      return why(e);
+    }
+  }
+
   /** Edit or unsend one of our messages: null, or what went wrong. */
   async function change(id: string, body: string | null) {
     try {
       const m = body === null ? await call<Message>("unsend_message", { id }) : await call<Message>("edit_message", { id, body });
-      messages = messages.map((x) => (x.id === id ? { ...m, reactions: m.unsent ? null : x.reactions } : x));
+      messages = messages.map((x) => (x.id === id ? keep(x, m) : x));
       return null;
     } catch (e) {
       return why(e);
@@ -636,6 +652,7 @@
         {send}
         {react}
         {change}
+        {pin}
         mute={(until: number | null, forever?: boolean) => mute(current!.id, until, forever)}
         forward={(what: Forwarding) => {
           forwarding = what;
