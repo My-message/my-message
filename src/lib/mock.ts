@@ -323,6 +323,14 @@ const handlers: Record<string, (a: any) => any> = {
       const id = handlers.send_files({ contact, paths: a.paths });
       return { contact, ok: true, id, waiting: c.composer === "offline" };
     }),
+  // As the core does: only finished files still on disk ("ย้าย" in the
+  // name stands for one that was moved).
+  forward_file: (a) => {
+    const t = transfers.find((t) => t.id === a.id);
+    if (!t || t.status !== "done" || t.outbox) throw "ส่งต่อได้เฉพาะไฟล์ที่ส่งหรือรับเสร็จแล้ว";
+    if (t.name.includes("ย้าย")) throw "ไม่พบไฟล์ อาจถูกย้ายหรือลบไปแล้ว";
+    return handlers.send_files_many({ contacts: a.contacts, paths: [`C:\\Users\\me\\Downloads\\${t.name}`] });
+  },
   // As the core does, but the change "reaches" the other side at once.
   edit_message: (a) => {
     const m = ownMessage(a.id);

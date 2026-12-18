@@ -108,7 +108,10 @@ test("files sit in the chat in time order with their state", async ({ page }) =>
 
 test("received images show a thumbnail, and a moved one says so", async ({ page }) => {
   await openChat(page, "สมหญิง ใจดี");
-  await expect(fileCard(page, "ภาพหน้าจอ 2026-12-15 09.12.40.png").locator("img")).toBeVisible();
+  // Thumbnails load once the card is in view.
+  const shot = fileCard(page, "ภาพหน้าจอ 2026-12-15 09.12.40.png");
+  await shot.scrollIntoViewIfNeeded();
+  await expect(shot.locator("img")).toBeVisible();
   const moved = fileCard(page, "ภาพที่ถูกย้ายไปแล้ว.png");
   await moved.scrollIntoViewIfNeeded();
   await expect(moved).toContainText("ไม่พบไฟล์");

@@ -7,6 +7,7 @@
   import ContactList from "./ContactList.svelte";
   import Menu from "./Menu.svelte";
   import Modal from "./Modal.svelte";
+  import Forward, { type Forwarding } from "./Forward.svelte";
   import { HOUR, dndValue, isQuiet, tomorrowAt8, untilText, type DndState, type QuietValue } from "../quiet";
   import MultiSend from "./MultiSend.svelte";
   import Palette, { type Command } from "./Palette.svelte";
@@ -27,7 +28,8 @@
   /** Secrets received this session, per contact (never stored). */
   let secrets = $state<Record<number, Message[]>>({});
   let transfers = $state<Transfer[]>([]);
-  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi" | "away">("");
+  let modal = $state<"" | "verify" | "transfers" | "palette" | "settings" | "multi" | "away" | "forward">("");
+  let forwarding = $state<Forwarding | null>(null);
   let away = $state<AwayState | null>(null);
 
   // Do not disturb: kept by the core, which also stops the banners. The
@@ -635,6 +637,10 @@
         {react}
         {change}
         mute={(until: number | null, forever?: boolean) => mute(current!.id, until, forever)}
+        forward={(what: Forwarding) => {
+          forwarding = what;
+          modal = "forward";
+        }}
         typing={!!typing[current.id]}
         {sendSecret}
         {attach}
@@ -684,6 +690,10 @@
         if (!picked.length) stopPicking();
       }}
     />
+  </Modal>
+{:else if modal === "forward" && forwarding}
+  <Modal label={forwarding.kind === "text" ? "ส่งต่อข้อความ" : "ส่งต่อไฟล์"} close={() => (modal = "")} width="520px">
+    <Forward what={forwarding} {contacts} sent={multiSent} close={() => (modal = "")} />
   </Modal>
 {:else if modal === "away" && away}
   <Modal label="สถานะไม่อยู่" close={() => (modal = "")} width="480px">

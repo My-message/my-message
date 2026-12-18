@@ -4,6 +4,7 @@
   import { markParts, searchQuery, size, STATE, time, transferLine } from "../util";
   import Avatar from "./Avatar.svelte";
   import Menu from "./Menu.svelte";
+  import type { Forwarding } from "./Forward.svelte";
   import { HOUR, isQuiet, untilText } from "../quiet";
   import SecretCard from "./SecretCard.svelte";
 
@@ -16,6 +17,7 @@
     react,
     change,
     mute,
+    forward,
     typing = false,
     sendSecret,
     attach,
@@ -40,6 +42,8 @@
     react: (id: string, emoji: string | null) => Promise<string | null>;
     /** Edit one of our messages (`null` unsends it). */
     change: (id: string, body: string | null) => Promise<string | null>;
+    /** Open the forward window for a message or a file. */
+    forward: (what: Forwarding) => void;
     /** Mute this person until a time, for good, or (both empty) unmute. */
     mute: (until: number | null, forever?: boolean) => Promise<string | null>;
     /** The contact is typing to us right now. */
@@ -609,6 +613,10 @@
               <div class="fbtns">
                 <button type="button" class="link" aria-label="ยกเลิกไฟล์ที่รอส่ง {f.name}" onclick={() => cancelFile(f.id)}>ยกเลิก</button>
               </div>
+            {:else if f.status === "done" && !f.outbox}
+              <div class="fbtns">
+                <button type="button" class="link" aria-label="ส่งต่อไฟล์ {f.name}" onclick={() => forward({ kind: "file", id: f.id, name: f.name, total: f.total })}>ส่งต่อ</button>
+              </div>
             {/if}
           </div>
           {#if f.created_at}<span class="meta">{time(f.created_at)}</span>{/if}
@@ -660,6 +668,7 @@
             {#if m.change === "pending"}<span>· รอส่งการแก้ไข</span>{:else if m.change === "refused"}<span class="refused">· อีกฝ่ายใช้แอปรุ่นเก่า ยังเห็นข้อความเดิม</span>{/if}
             {#if canQuote(m) && !secretMode && !keyChanged}
               <button type="button" class="link reply" aria-label="ตอบกลับข้อความนี้" onclick={() => startReply(m)}>ตอบกลับ</button>
+              <button type="button" class="link reply" aria-label="ส่งต่อข้อความนี้" onclick={() => forward({ kind: "text", body: m.body })}>ส่งต่อ</button>
               <button
                 type="button"
                 class="link reply react"

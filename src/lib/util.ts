@@ -150,3 +150,24 @@ export function markParts(text: string, needle: string) {
   if (at < text.length) parts.push({ text: text.slice(at), hit: false });
   return parts;
 }
+
+/** One person's result from sending to several people. */
+export type Outcome = { contact: number; ok: boolean; error?: string; waiting?: boolean; message?: import("./api").Message };
+
+/**
+ * What happened after sending to `total` people, in one line, and who it
+ * could not reach (with why). Results may hold more than one per person
+ * (text and files); a person fails if any part failed.
+ */
+export function summarize(results: Outcome[], total: number) {
+  const failed = new Map<number, string>();
+  const waiting = new Set<number>();
+  for (const r of results) {
+    if (!r.ok) failed.set(r.contact, r.error ?? "ส่งไม่สำเร็จ");
+    else if (r.waiting) waiting.add(r.contact);
+  }
+  const w = [...waiting].filter((id) => !failed.has(id)).length;
+  const text =
+    `ส่งถึง ${total - failed.size} คน` + (w ? ` · ${w} คนรอส่งเมื่อกลับมาออนไลน์` : "") + (failed.size ? ` · ส่งไม่ได้ ${failed.size} คน` : "");
+  return { text, failed };
+}

@@ -4,8 +4,7 @@
   import { call, why, type Contact, type Message } from "../api";
   import { pickFiles } from "../pick";
   import Avatar from "./Avatar.svelte";
-
-  type Outcome = { contact: number; ok: boolean; error?: string; waiting?: boolean; message?: Message };
+  import { summarize, type Outcome } from "../util";
 
   let {
     recipients,
@@ -58,17 +57,8 @@
       if (body) results.push(...(await call<Outcome[]>("send_text_many", { contacts, body })));
       if (paths.length) results.push(...(await call<Outcome[]>("send_files_many", { contacts, paths })));
 
-      const failed = new Map<number, string>();
-      const waiting = new Set<number>();
-      for (const r of results) {
-        if (!r.ok) failed.set(r.contact, r.error ?? "ส่งไม่สำเร็จ");
-        else if (r.waiting) waiting.add(r.contact);
-      }
+      const { text: summary, failed } = summarize(results, contacts.length);
       const messages = results.filter((r) => r.ok && r.message).map((r) => r.message!);
-      const reached = contacts.length - failed.size;
-      const w = [...waiting].filter((id) => !failed.has(id)).length;
-      const summary =
-        `ส่งถึง ${reached} คน` + (w ? ` · ${w} คนรอส่งเมื่อกลับมาออนไลน์` : "") + (failed.size ? ` · ส่งไม่ได้ ${failed.size} คน` : "");
       sent(messages, summary);
       if (failed.size === 0) {
         keepOnly([]); // everyone reached: clear the choice

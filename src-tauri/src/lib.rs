@@ -746,6 +746,33 @@ fn path_in(history: &[TransferRecord], id: &str) -> Res<PathBuf> {
         .ok_or_else(|| "ไม่พบไฟล์".to_string())
 }
 
+/// Where a file in the chat is, if it can be forwarded: it finished
+/// sending or arriving and is still there.
+fn forwardable(history: &[TransferRecord], id: &str) -> Res<PathBuf> {
+    let tid = transfer_id(id)?.0;
+    let done = history
+        .iter()
+        .find(|r| r.id == tid)
+        .is_some_and(|r| history_status(r.status) == "done");
+    if !done {
+        return Err("ส่งต่อได้เฉพาะไฟล์ที่ส่งหรือรับเสร็จแล้ว".into());
+    }
+    match path_in(history, id) {
+        Ok(p) if p.exists() => Ok(p),
+        Ok(_) | Err(_) => Err("ไม่พบไฟล์ อาจถูกย้ายหรือลบไปแล้ว".into()),
+    }
+}
+
+/// Send a file from a chat on to other people, from where it is on this
+/// device: one result per person, as `send_files_many` gives.
+#[tauri::command]
+async fn forward_file(app: AppHandle, id: String, contacts: Vec<u64>) -> Res<Vec<Value>> {
+    let c = core(&app.state::<Shared>())?;
+    c.unlocked()?;
+    let path = forwardable(&c.messenger.transfer_history().map_err(err)?, &id)?;
+    send_files_many(app, contacts, vec![path.to_string_lossy().into_owned()]).await
+}
+
 /// Stored messages containing `query`, newest first: from everyone (at most
 /// 50) or from one person (at most 1,000). Each hit carries the part of the
 /// message around the match and where the match is in it, in UTF-16 units.
@@ -1726,6 +1753,7 @@ pub fn run() {
             dnd_state,
             set_dnd,
             set_mute,
+            forward_file,
             send_text_many,
             send_files_many,
             send_pasted_image,
@@ -1854,6 +1882,37 @@ mod tests {
         assert_eq!(v[0]["status"], "interrupted");
         assert_eq!(v[1]["status"], "cancelled");
         assert_eq!(v[2]["image"], false, "three files, not one image");
+    }
+
+    #[test]
+    fn only_finished_files_that_are_still_there_can_be_forwarded() {
+        let dir = std::env::temp_dir().join(format!("mm-forward-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("สรุปประชุม.pdf");
+        std::fs::write(&here, b"pdf").unwrap();
+        let at = |n: u8, status: u8, path: Option<&PathBuf>| TransferRecord {
+            local_path: path.map(|p| p.to_string_lossy().into_owned()),
+            ..rec(n, "f", status, 1)
+        };
+        let gone = dir.join("ลบแล้ว.pdf");
+        let history = [
+            at(1, 3, Some(&here)),
+            at(2, 1, Some(&here)),
+            at(3, 3, None),
+            at(4, 3, Some(&gone)),
+            at(5, 5, Some(&here)),
+        ];
+        let id = |n: u8| format!("{n:02x}").repeat(16);
+        assert_eq!(forwardable(&history, &id(1)).unwrap(), here);
+        let not_done = "ส่งต่อได้เฉพาะไฟล์ที่ส่งหรือรับเสร็จแล้ว";
+        let missing = "ไม่พบไฟล์ อาจถูกย้ายหรือลบไปแล้ว";
+        assert_eq!(forwardable(&history, &id(2)).unwrap_err(), not_done);
+        assert_eq!(forwardable(&history, &id(5)).unwrap_err(), not_done);
+        assert_eq!(forwardable(&history, &id(9)).unwrap_err(), not_done);
+        assert_eq!(forwardable(&history, &id(3)).unwrap_err(), missing);
+        assert_eq!(forwardable(&history, &id(4)).unwrap_err(), missing);
+        assert!(forwardable(&history, "../x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
