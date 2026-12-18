@@ -2,7 +2,7 @@
 
 Chat and file sharing on your local network, in the spirit of IP Messenger, but end-to-end encrypted and with real identity verification. No server, no accounts, no internet connection needed. Runs on Windows, macOS and Linux.
 
-> Status: version 0.1.0, in development (change `p2p-direct-messaging`: 34 of 44 tasks done). Tested in real use on several Windows machines and on Linux (XFCE) on the same network. macOS has not been tested on real hardware yet.
+> Status: version 0.2.0, in development (change `p2p-direct-messaging`: 34 of 44 tasks done). Tested in real use on several Windows machines and on Linux (XFCE) on the same network. macOS has not been tested on real hardware yet.
 >
 > The app's interface is in Thai.
 
